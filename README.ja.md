@@ -16,7 +16,8 @@
 | エッセイ 256 tok、C=1 / C=4 `temp=0.7, top_p=0.95`（CUDA Graph） | **139.5** / **270.6 tok/s** | — | — |
 | エッセイ 256 tok、C=4 Normal / DSpark-2（合計） | **271.9** / **209.6 tok/s** | 78.3 tok/s | 55.9 tok/s |
 | エッセイ 256 tok、C=8 Normal / DSpark-2（合計） | **358.4** / **238.3 tok/s** | — | — |
-| Python コードリファクタ 256 tok、C=1 Normal / DSpark-2 / DSpark-3（engine） | **150.1** / **174.8** / **176.3 tok/s** | — | — |
+| Python コードリファクタ 256 tok、C=1 Normal / DSpark-2 / DSpark-3（engine、3回平均 / ピーク） | **159.0** / **195.3**（peak **201.5**） / **188.6**（peak **198.8**）**tok/s** | — | — |
+| ~2.6K tok プロンプトデコード、C=1 Normal / DSpark-3（`in=2,648`, `gen=128`） | **145.1** / **172.7 tok/s** | — | — |
 | ~4.2K tok ニードル検索、C=1 Normal / DSpark-3 | **130.7** / **152.6 tok/s** | — | — |
 | ~15.4K–16.3K tok 長文デコード、C=1 Normal / DSpark-3 | **114.8** / **110.7 tok/s** | — | — |
 
@@ -37,7 +38,7 @@
 
 - 短〜中長文（512〜8K）では既定の `--prefill-chunk 1024` が **810〜1,034 tok/s** と高速で、16K 以上の長文では `--prefill-chunk 2048` が最大 +2.8%（64K で **417.8 tok/s**）上回ります。
 - DSpark-3 有効時の Prefill オーバーヘッドは全コンテキスト長で **1.3%〜3.6%** に収まります。
-- **325/325** の FP64/TP2/CUDA-Graph 演算子単体テスト（全ホットカーネル 0 B スタック/スピル）、PyTorch リファレンスとの **32/32** 完全トークン一致（Normal Graph/Eager・DSpark-2/3/5/7・Graph キャプチャ Direct BF16 サンプリング経路）、HF `AutoTokenizer` 一致、4K/16K SWA-1024 / Paged-KV 長文デコード、ネイティブ 262K 最大コンテキスト計画、および `C=1..8` 並列サービングを検証済みです。複数トークン処理（Prefill・DSpark 検証・C≥2）の MoE 出力は `atomicAdd` で集約するため、長い生成は実行ごとにビット再現しません（DSpark 単発計測の tok/s にはドラフト受容率の揺らぎを含みます）。
+- **503/503** の FP64/TP2/CUDA-Graph 演算子単体テスト（変更ホットカーネルすべて 0 B スタック/スピル）、PyTorch リファレンスとの **32/32** 完全トークン一致（Normal Graph/Eager・DSpark-2/3/5/7・Graph キャプチャ Direct BF16 サンプリング経路）、HF `AutoTokenizer` 一致、2.6K/4K/16K SWA-1024 / Paged-KV 長文デコード、ネイティブ 262K 最大コンテキスト計画、および `C=1..8` 並列サービングを検証済みです。複数トークン処理（Prefill・DSpark 検証・C≥2）の MoE 出力は `atomicAdd` で集約するため、長い生成は実行ごとにビット再現しません（DSpark 単発計測の tok/s にはドラフト受容率の揺らぎを含みます）。
 - **V100-32GB×2 互換性**: VRAM 計画や P2P / NVLink / 非 P2P（CUDA UVA ステージング）フォールバック経路は 16 GB VRAM や PCIe 固定の前提を持たないため、同一の `sm_70` ビルドで **2× V100-32GB**（NVLink / PCIe P2P / 非 P2P）および単体 **V100-32GB (`--tp 1`)** に対応します（物理 32 GB V100 実機での単独ベンチマーク計測は未記録です）。
 
 ### Inkling-2-Mini クイックスタート

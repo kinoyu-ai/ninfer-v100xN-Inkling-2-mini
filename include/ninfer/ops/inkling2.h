@@ -8,6 +8,9 @@
 
 namespace ninfer::ops {
 
+struct Inkling2QkvKvWriteArgs;
+struct Inkling2AttnFusedPrologueArgs;
+
 // ---------------------------------------------------------------------------
 // 1. Generalized Volta BF16 Linear & Output Head
 // ---------------------------------------------------------------------------
@@ -23,18 +26,24 @@ void inkling2_bf16_linear_pair(const Tensor& x0, const Tensor& w0, Tensor& out0,
                                cudaStream_t stream);
 
 // Triple projection (e.g. q_gate_r_sink + k_proj + v_proj in ONE launch -> zero tail wave & 96 fewer launches!).
+// Optional kv_write (T in [1..8]): schedules K/V first and runs Last-CTA static K/V SConv + K-clip +
+// V-RMSNorm + direct KV write completely overlapped with q_gate_r_sink!
 void inkling2_bf16_linear_triple(const Tensor& x0, const Tensor& w0, Tensor& out0,
                                  const Tensor& x1, const Tensor& w1, Tensor& out1,
                                  const Tensor& x2, const Tensor& w2, Tensor& out2,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 const Inkling2QkvKvWriteArgs* kv_write = nullptr);
 
 // 5-way projection (global layers: q_gate_r_sink + k_proj + v_proj + k_sconv_proj + v_sconv_proj in ONE launch!).
+// Optional kv_write (T in [1..8]): schedules K/V/dyn first and runs Last-CTA dynamic K/V SConv + K-clip +
+// V-RMSNorm + direct KV write completely overlapped with q_gate_r_sink!
 void inkling2_bf16_linear_5way(const Tensor& x0, const Tensor& w0, Tensor& out0,
                                const Tensor& x1, const Tensor& w1, Tensor& out1,
                                const Tensor& x2, const Tensor& w2, Tensor& out2,
                                const Tensor& x3, const Tensor& w3, Tensor& out3,
                                const Tensor& x4, const Tensor& w4, Tensor& out4,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               const Inkling2QkvKvWriteArgs* kv_write = nullptr);
 
 // Output head + optional softcap + optional vocab-limit masking + optional local argmax.
 // w: BF16 [K, N_shard], x: BF16 [K, T].
@@ -135,7 +144,7 @@ void inkling2_loop_control_qkv(const Tensor& cur0, const Tensor& cur1, const Ten
                                bool skip_prep = false, std::int32_t* done_counters = nullptr);
 
 // Mega-fused Pre-Attn Core: Paired Cross-Pass AttnRes (S=2,Q=4) + Pre-Attn AttnRes (S1=1..4,Q1=1/3)
-// + Q/K/V Loop Controllers + Post-RMSNorm in ONE launch at T==1 (with fused fallback for T>=2)!
+// + Q/K/V Loop Controllers + Post-RMSNorm in ONE launch for T in [1..4] (with fused fallback for T>=5)!
 // Writes msgs[3] (needed by Pre-MoE) and final normalized out0, out1, out2 (q_in, k_in, v_in).
 // tmp_msg_outs[4] (with tmp_msg_outs[3] == msg3_out) and tmp_cur_outs[num_cur_q] are used by the
 // fallback path (must not alias out0..out2).
@@ -274,36 +283,69 @@ void inkling2_tp2_packet_allreduce_residual(
     Tensor& residual_inout, cudaStream_t stream);
 
 // Dedicated zero-barrier per-pack (288-CTA) TP2 direct-P2P Packet AllReduce + static SConv
-// arguments for T == 1 decode projection epilogues (o_proj and MoE w2).
-// Buffer layout per rank: [2 * 288] Bf16x8Pack (initialized to 0xFF) + [288] unsigned epochs (=0)
-// = 10,368 bytes total. Must only be used when the corresponding `inkling2_can_fuse_tp2_ar_sconv_*`
+// arguments for T in [1..4] decode / verify projection epilogues (o_proj and T==1 MoE w2).
+// Buffer layout per rank: [2 * 4 * 288] Bf16x8Pack (initialized to 0xFF) + [288] unsigned epochs (=0)
+// = 38,016 bytes total. Must only be used when the corresponding `inkling2_can_fuse_tp2_ar_sconv_*`
 // occupancy query confirms >= 288 co-resident CTAs on BOTH ranks (guarantees deadlock freedom).
 struct Inkling2Tp2ArSconvArgs {
     void* pkt_local              = nullptr;
     void* pkt_peer               = nullptr;
     const void* sconv_weight     = nullptr; // BF16 [4, 2304]
     float* state_pool            = nullptr; // FP32 state_base + layer_sconv_off
-    const std::int32_t* lane_ids = nullptr; // I32 [1]
+    float* verify_pool           = nullptr; // non-null => verify mode (writes snapshots, keeps state_pool)
+    const std::int32_t* lane_ids = nullptr; // I32 [batch_size]
     std::size_t lane_stride      = 0;       // lane_sconv_floats
-    const void* residual_add     = nullptr; // optional BF16 [2304]
-    const void* block_copy_src   = nullptr; // optional BF16 [2304]
-    void* block_copy_dst         = nullptr; // optional BF16 [2304]
+    std::int32_t max_verify_len  = 0;       // max verify snapshots per lane (verify mode)
+    const void* residual_add     = nullptr; // optional BF16 [2304, T]
+    const void* block_copy_src   = nullptr; // optional BF16 [2304, T]
+    void* block_copy_dst         = nullptr; // optional BF16 [2304, T]
 };
 
-constexpr std::size_t kInkling2FusedTp2PktPayloadBytes = 2ULL * 288ULL * 16ULL; // 9,216 B
-constexpr std::size_t kInkling2FusedTp2PktEpochBytes   = 288ULL * 4ULL;         // 1,152 B
+constexpr std::size_t kInkling2FusedTp2PktMaxT         = 4ULL;
+constexpr std::size_t kInkling2FusedTp2PktPayloadBytes =
+    2ULL * kInkling2FusedTp2PktMaxT * 288ULL * 16ULL;                            // 36,864 B
+constexpr std::size_t kInkling2FusedTp2PktEpochBytes = (288ULL + 32ULL) * 4ULL; // 1,280 B (288 epochs + 32 row_done)
 constexpr std::size_t kInkling2FusedTp2PktTotalBytes =
-    kInkling2FusedTp2PktPayloadBytes + kInkling2FusedTp2PktEpochBytes; // 10,368 B
+    kInkling2FusedTp2PktPayloadBytes + kInkling2FusedTp2PktEpochBytes;          // 38,144 B
 
-// Query whether `device` can hold all 288 CTAs co-resident (deadlock-free) for fused T==1 AR+SConv.
+constexpr std::size_t kInkling2ArgmaxPktMaxCols      = 64ULL;
+constexpr std::size_t kInkling2ArgmaxPktPayloadBytes = 2ULL * kInkling2ArgmaxPktMaxCols * 16ULL; // 2,048 B
+constexpr std::size_t kInkling2ArgmaxPktEpochBytes   = 256ULL;
+constexpr std::size_t kInkling2ArgmaxPktTotalBytes =
+    kInkling2ArgmaxPktPayloadBytes + kInkling2ArgmaxPktEpochBytes; // 2,304 B
+
+// Zero-event two-epoch TP2 direct-P2P packet argmax (columns <= 64, 1 CTA of 64 threads).
+// Eliminates cross-GPU cudaEvent dependencies inside Decode/Verify/Draft graphs so each GPU
+// can capture and launch an independent single-device CUDA Graph with ~5 us skew.
+void inkling2_tp2_packet_allreduce_argmax(const Tensor& local_vals, const Tensor& local_ids,
+                                          void* argmax_pkt_local, void* argmax_pkt_peer,
+                                          int rank, std::int32_t shard_rows,
+                                          Tensor& output_ids, cudaStream_t stream);
+
+// Query whether `device` can hold all 288 CTAs co-resident (deadlock-free) for fused AR+SConv.
 bool inkling2_can_fuse_tp2_ar_sconv_t1_oproj(int device);
+bool inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(int device);
 bool inkling2_can_fuse_tp2_ar_sconv_t1_moe(int device);
+bool inkling2_can_fuse_tp2_ar_sconv_small_t_moe(int device);
 
 // Fused T == 1 BF16 row-parallel linear (N=2304, K%8==0) + TP2 Packet AllReduce + static SConv
 // (+ optional residual_add / block_copy) in ONE zero-barrier 288-CTA launch!
 void inkling2_bf16_linear_tp2_ar_sconv_t1(const Tensor& x, const Tensor& w,
                                           const Inkling2Tp2ArSconvArgs& ar, Tensor& out,
                                           cudaStream_t stream);
+
+// Fused T in [2..4] BF16 row-parallel linear (N=2304, K%8==0) + TP2 Packet AllReduce + static SConv
+// (Decode for B in [2..4] with verify_pool==nullptr, OR Verify for B==1, V in [2..4] with verify_pool!=nullptr)!
+void inkling2_bf16_linear_tp2_ar_sconv_small_t(const Tensor& x, const Tensor& w,
+                                               const Inkling2Tp2ArSconvArgs& ar,
+                                               std::int32_t batch_size, Tensor& out,
+                                               cudaStream_t stream);
+
+// Fused T in [2..4] BF16 row-parallel linear (N=2304, K%8==0) + TP2 Packet AllReduce + in-place
+// residual_add (for DSpark MTP o_proj & down_proj using the dedicated 288-CTA packet mailbox!).
+void inkling2_bf16_linear_tp2_ar_residual_small_t(const Tensor& x, const Tensor& w,
+                                                  void* pkt_local, void* pkt_peer,
+                                                  Tensor& residual_inout, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // 4. Inkling-2 Attention (L2Clip + Tau + RelBias + KV Append + SWA/Full Sink GQA)
@@ -338,6 +380,31 @@ struct Inkling2AttnSconvArgs {
     std::int32_t max_verify_len = 0;
 };
 
+// Optional Last-CTA K/V SConv + K-clip + V-RMSNorm + Direct KV Write fused inside bf16_linear_{triple,5way}!
+struct Inkling2QkvKvWriteArgs {
+    Inkling2KvTarget kv{};
+    Inkling2AttnSconvArgs sconv{};
+    const std::int32_t* positions = nullptr; // I32 [T]
+    const std::int32_t* tok_lanes = nullptr; // I32 [T]
+    std::int32_t* kv_done         = nullptr; // I32 [num_kv_heads] pre-zeroed
+    std::int32_t num_kv_heads     = 0;
+    float qk_clip_threshold       = 0.0f;
+    float eps                     = 1e-6f;
+};
+
+// Optional inline Q-clip + R-clip + SMEM R@rel_proj fused inside inkling2_attn_decode_verify!
+// Eliminates all 48 attn_prologue_fused launches on Decode/Verify when combined with Inkling2QkvKvWriteArgs!
+struct Inkling2AttnFusedPrologueArgs {
+    const void* q_clip_scale    = nullptr; // BF16 [128, num_q_heads]
+    const void* rel_clip_scale  = nullptr; // BF16 [16, num_q_heads]
+    const void* rel_logits_proj = nullptr; // BF16 [1024, 16]
+    float qk_clip_threshold     = 0.0f;
+    float rel_clip_threshold    = 0.0f;
+    float log_floor             = 0.0f;
+    float log_alpha             = 0.0f;
+    float eps                   = 1e-6f;
+};
+
 // Fused prologue:
 //   - Extracts Q, R from packed q_gate_r_sink [q_dim + q_dim + r_dim + n_q, T]
 //   - Applies q_l2_clip (+ tau if !is_local) -> q_out [head_dim, n_q, T]
@@ -369,7 +436,8 @@ void inkling2_attn_decode_verify(const Tensor& q, const Tensor& q_gate_r_sink,
                                  std::int32_t num_q_heads, std::int32_t num_kv_heads,
                                  std::int32_t swa_window, float* split_scratch,
                                  std::int32_t max_splits, Tensor& out, cudaStream_t stream,
-                                 std::int32_t* split_done = nullptr);
+                                 std::int32_t* split_done                       = nullptr,
+                                 const Inkling2AttnFusedPrologueArgs* fused_pro = nullptr);
 
 // Prefill attention (single lane, `tokens` contiguous queries starting at `start_pos`).
 // Same exact relative-bias, sink absorption, SWA-1024 / global causal semantics + sigmoid(gate).
@@ -413,9 +481,9 @@ void inkling2_moe_router_fused(const Tensor& x, const Tensor& router_weight,
                                Inkling2MoeScratch& scratch, cudaStream_t stream,
                                std::int32_t prep_mode = 0);
 
-// Zero-barrier fused Pre-MoE Non-Core: Block AttnRes (S in [1..5], Q=1) + post-RMSNorm (mlp_norm)
-// + Router GEMV + sigmoid+bias Bitonic Top-8 + optional x_staged in ONE launch at T==1
-// (clean fallback to inkling2_attn_res_mix + inkling2_moe_router_fused for T >= 2).
+// Fused Pre-MoE Non-Core: Block AttnRes (S in [1..5], Q=1) + post-RMSNorm (mlp_norm)
+// + Router GEMV + sigmoid+bias Bitonic Top-8 + optional x_staged in ONE launch at T == 1
+// (T in [2..8] uses zero-redundancy T-CTA AttnRes+mlp_norm+prep + 128-CTA 0-spin Bitonic router).
 void inkling2_attn_res_moe_router_fused(const void* const* source_ptrs, std::int32_t num_sources,
                                         const Tensor& query_f32, const Tensor& mlp_norm_w,
                                         const Tensor& router_weight, const Tensor& router_bias_f32,
@@ -424,8 +492,8 @@ void inkling2_attn_res_moe_router_fused(const void* const* source_ptrs, std::int
                                         std::int32_t prep_mode = 0);
 
 // Mega-fused Pre-MoE Core: Block AttnRes (S in [1..5], Q=1) + Loop Control Prep + Down + UpBlend
-// + Post-RMSNorm (mlp_norm) + Router GEMV + Bitonic Top-8 + optional x_staged in ONE launch at T==1
-// (clean fallback to attn_res_mix_and_prep + fused loop_control + moe_router_fused for T >= 2).
+// + Post-RMSNorm (mlp_norm) + Router GEMV + Bitonic Top-8 + optional x_staged in ONE launch at T == 1
+// (T >= 2 uses 4-barrier attn_res_mix_and_prep + single-launch 64x288 loop_control + 128-CTA Bitonic router).
 void inkling2_attn_res_loop_ctrl_moe_router_fused(
     const void* const* source_ptrs, std::int32_t num_sources, const Tensor& query_f32,
     const Tensor& msg, const Tensor& down_w, const Tensor& gain_forget_w,

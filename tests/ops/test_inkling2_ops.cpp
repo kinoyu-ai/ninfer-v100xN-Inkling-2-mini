@@ -1073,8 +1073,8 @@ void test_norms_attnres_controller(cudaStream_t stream) {
             CUDA_CHECK(cudaGraphDestroy(g));
         }
 
-        // Wave 6c: Mega-fused Group B (attn_res_pair_loop_ctrl_qkv_fused) across S1=1,3,4 x Q1=1,3 x T=1,4
-        for (int t_case : {1, 4}) {
+        // Wave 6c / 8b: Mega-fused Group B (attn_res_pair_loop_ctrl_qkv_fused) across S1=1,3,4 x Q1=1,3 x T=1..4
+        for (int t_case : {1, 2, 3, 4}) {
             for (int s1_case : {1, 3, 4}) {
                 for (int q1_case : {1, 3}) {
                     std::vector<DevBuf> dbank, dcur_s, dmsg_r, dmsg_f, dcur_r, dcur_f, ddn, dgf, dnw, dor, dof;
@@ -1154,7 +1154,7 @@ void test_norms_attnres_controller(cudaStream_t stream) {
                                     to_f64_from_bf16(eager_b[c]), 4e-2, 2.5e-2);
                     }
 
-                    if (t_case == 1 && (s1_case == 1 || s1_case == 4)) {
+                    if ((t_case == 1 || t_case == 4) && (s1_case == 1 || s1_case == 4)) {
                         cudaGraph_t g = nullptr;
                         cudaGraphExec_t gexec = nullptr;
                         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -1169,7 +1169,7 @@ void test_norms_attnres_controller(cudaStream_t stream) {
                         }
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                         for (int c = 0; c < 3; ++c) {
-                            if (dof[c].download<std::uint16_t>(H) != eager_b[c]) {
+                            if (dof[c].download<std::uint16_t>(t_case * H) != eager_b[c]) {
                                 throw std::runtime_error("GroupB mega-fused CUDA Graph 16-rep mismatch");
                             }
                         }
@@ -1886,6 +1886,256 @@ void test_attention(cudaStream_t stream) {
                       is_local ? "SWA" : "Full", total_k);
         check_close(lbl, ref, got_last, 2e-2, 2e-2);
     }
+
+    // Wave 8 Batch 2/8: Fused QKV+KV-Write (triple/5way) + Fused 8w Inline-Prologue & Shared-KV Attention
+    // Tests T=1 Decode, T=4 Decode (B=4), Verify Q in {2,3,4} across SWA (local) & Paged (global),
+    // short single-split (24), SWA-boundary (1025), medium (1200), and long (4096) + Graph replay!
+    for (const int case_id : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        const bool is_local = (case_id == 0 || case_id == 2 || case_id == 5 || case_id == 7);
+        const bool is_ver   = (case_id >= 2);
+        const int B         = (case_id == 1) ? 4 : 1;
+        const int Q         = (case_id == 5) ? 2 : ((case_id == 6 || case_id == 7) ? 3 : (is_ver ? 4 : 1));
+        const int T         = B * Q;
+        const int total_k   = (case_id == 0 || case_id == 6) ? 24
+                              : (case_id == 5 ? 1025 : (case_id == 4 ? 4096 : 1200));
+        const int H_in      = 256;
+        const int n_q_loc = 12, n_kv_loc = 4, kv_ch = n_kv_loc * D;
+        const int qgrs_n   = 2 * n_q_loc * D + n_q_loc * d_rel + n_q_loc;
+        const int ring_cap = 1024;
+        const int max_pg   = (total_k + 63) / 64 + 4;
+        const std::size_t lane_stride = static_cast<std::size_t>(2 * 3 * kv_ch);
+        const std::size_t k_off = 0, v_off = static_cast<std::size_t>(3 * kv_ch);
+
+        auto hx    = rand_bf16(rng, T * H_in, 0.3f);
+        auto hwq   = rand_bf16(rng, qgrs_n * H_in, 0.1f);
+        auto hwk   = rand_bf16(rng, kv_ch * H_in, 0.1f);
+        auto hwv   = rand_bf16(rng, kv_ch * H_in, 0.1f);
+        auto hwkd  = rand_bf16(rng, 4 * n_kv_loc * H_in, 0.1f);
+        auto hwvd  = rand_bf16(rng, 4 * n_kv_loc * H_in, 0.1f);
+        auto hksw  = rand_bf16(rng, kv_ch * 4, 0.25f);
+        auto hvsw  = rand_bf16(rng, kv_ch * 4, 0.25f);
+        auto hqs   = rand_bf16(rng, n_q_loc * D, 1.0f);
+        auto hrs   = rand_bf16(rng, n_q_loc * d_rel, 1.0f);
+        auto hrp   = rand_bf16(rng, d_rel * rel_ext, 0.15f);
+        auto hst   = rand_f32(rng, B * lane_stride, 0.4f);
+
+        std::vector<std::int32_t> hbl(B), htl(T), hpos(T);
+        for (int b = 0; b < B; ++b) {
+            hbl[b] = b;
+            for (int q = 0; q < Q; ++q) {
+                htl[b * Q + q]  = b;
+                hpos[b * Q + q] = total_k - Q + q;
+            }
+        }
+        std::vector<std::int32_t> hbt(B * max_pg);
+        for (int b = 0; b < B; ++b) {
+            for (int p = 0; p < max_pg; ++p) { hbt[b * max_pg + p] = b * max_pg + p; }
+            std::shuffle(hbt.begin() + b * max_pg, hbt.begin() + (b + 1) * max_pg,
+                         std::mt19937(700 + case_id * 17 + b));
+        }
+
+        const std::size_t ring_sz = static_cast<std::size_t>(B) * ring_cap * kv_ch;
+        const std::size_t page_sz = static_cast<std::size_t>(B) * max_pg * n_kv_loc * 64 * D;
+        auto hring_k0 = is_local ? rand_bf16(rng, ring_sz, 0.25f) : std::vector<std::uint16_t>(1, 0);
+        auto hring_v0 = is_local ? rand_bf16(rng, ring_sz, 0.25f) : std::vector<std::uint16_t>(1, 0);
+        auto hpage_k0 = !is_local ? rand_bf16(rng, page_sz, 0.25f) : std::vector<std::uint16_t>(1, 0);
+        auto hpage_v0 = !is_local ? rand_bf16(rng, page_sz, 0.25f) : std::vector<std::uint16_t>(1, 0);
+
+        DevBuf dx(hx.size() * 2), dwq(hwq.size() * 2), dwk(hwk.size() * 2), dwv(hwv.size() * 2);
+        DevBuf dwkd(hwkd.size() * 2), dwvd(hwvd.size() * 2), dksw(hksw.size() * 2), dvsw(hvsw.size() * 2);
+        DevBuf dqs(hqs.size() * 2), drs(hrs.size() * 2), drp(hrp.size() * 2);
+        DevBuf dqgrs_r(T * qgrs_n * 2), dk_r(T * kv_ch * 2), dv_r(T * kv_ch * 2);
+        DevBuf dqgrs_f(T * qgrs_n * 2), dk_f(T * kv_ch * 2), dv_f(T * kv_ch * 2);
+        DevBuf dkd_r(T * 4 * n_kv_loc * 2), dvd_r(T * 4 * n_kv_loc * 2);
+        DevBuf dkd_f(T * 4 * n_kv_loc * 2), dvd_f(T * 4 * n_kv_loc * 2);
+        DevBuf dqc(T * n_q_loc * D * 2), drb(T * n_q_loc * rel_ext * 4);
+        DevBuf dst_r(B * lane_stride * 4), dst_f(B * lane_stride * 4);
+        DevBuf dver_r(B * 8 * lane_stride * 4), dver_f(B * 8 * lane_stride * 4);
+        DevBuf drk_r(hring_k0.size() * 2), drv_r(hring_v0.size() * 2);
+        DevBuf drk_f(hring_k0.size() * 2), drv_f(hring_v0.size() * 2);
+        DevBuf dpk_r(hpage_k0.size() * 2), dpv_r(hpage_v0.size() * 2);
+        DevBuf dpk_f(hpage_k0.size() * 2), dpv_f(hpage_v0.size() * 2);
+        DevBuf dbt(hbt.size() * 4), dbl(B * 4), dtl(T * 4), dpos(T * 4);
+        DevBuf dsplit(T * n_q_loc * 16 * (D + 4) * 4), dsdone(T * n_q_loc * 4), dkdone(n_kv_loc * 4);
+        DevBuf dout_r(T * n_q_loc * D * 2), dout_f(T * n_q_loc * D * 2), dout_g(T * n_q_loc * D * 2);
+
+        dx.upload(hx); dwq.upload(hwq); dwk.upload(hwk); dwv.upload(hwv);
+        dwkd.upload(hwkd); dwvd.upload(hwvd); dksw.upload(hksw); dvsw.upload(hvsw);
+        dqs.upload(hqs); drs.upload(hrs); drp.upload(hrp);
+        dst_r.upload(hst); dst_f.upload(hst); dver_r.zero(); dver_f.zero();
+        drk_r.upload(hring_k0); drv_r.upload(hring_v0); drk_f.upload(hring_k0); drv_f.upload(hring_v0);
+        dpk_r.upload(hpage_k0); dpv_r.upload(hpage_v0); dpk_f.upload(hpage_k0); dpv_f.upload(hpage_v0);
+        dbt.upload(hbt); dbl.upload(hbl); dtl.upload(htl); dpos.upload(hpos);
+        dsdone.zero(); dkdone.zero();
+
+        ops::Inkling2KvTarget kv_r{}, kv_f{};
+        kv_r.is_local = kv_f.is_local = is_local;
+        kv_r.ring_k = drk_r.ptr; kv_r.ring_v = drv_r.ptr; kv_r.ring_cap = ring_cap;
+        kv_f.ring_k = drk_f.ptr; kv_f.ring_v = drv_f.ptr; kv_f.ring_cap = ring_cap;
+        kv_r.paged_k = dpk_r.ptr; kv_r.paged_v = dpv_r.ptr;
+        kv_f.paged_k = dpk_f.ptr; kv_f.paged_v = dpv_f.ptr;
+        kv_r.block_tables = kv_f.block_tables = static_cast<const std::int32_t*>(dbt.ptr);
+        kv_r.max_logical_pages = kv_f.max_logical_pages = max_pg;
+
+        Tensor tx = make_t(dx.ptr, DType::BF16, H_in, T);
+        Tensor twq = make_t(dwq.ptr, DType::BF16, H_in, qgrs_n);
+        Tensor twk = make_t(dwk.ptr, DType::BF16, H_in, kv_ch);
+        Tensor twv = make_t(dwv.ptr, DType::BF16, H_in, kv_ch);
+        Tensor twkd = make_t(dwkd.ptr, DType::BF16, H_in, 4 * n_kv_loc);
+        Tensor twvd = make_t(dwvd.ptr, DType::BF16, H_in, 4 * n_kv_loc);
+        Tensor tqgrs_r = make_t(dqgrs_r.ptr, DType::BF16, qgrs_n, T);
+        Tensor tk_r = make_t(dk_r.ptr, DType::BF16, kv_ch, T);
+        Tensor tv_r = make_t(dv_r.ptr, DType::BF16, kv_ch, T);
+        Tensor tkd_r = make_t(dkd_r.ptr, DType::BF16, 4 * n_kv_loc, T);
+        Tensor tvd_r = make_t(dvd_r.ptr, DType::BF16, 4 * n_kv_loc, T);
+        Tensor tqgrs_f = make_t(dqgrs_f.ptr, DType::BF16, qgrs_n, T);
+        Tensor tk_f = make_t(dk_f.ptr, DType::BF16, kv_ch, T);
+        Tensor tv_f = make_t(dv_f.ptr, DType::BF16, kv_ch, T);
+        Tensor tkd_f = make_t(dkd_f.ptr, DType::BF16, 4 * n_kv_loc, T);
+        Tensor tvd_f = make_t(dvd_f.ptr, DType::BF16, 4 * n_kv_loc, T);
+        Tensor tqs = make_t(dqs.ptr, DType::BF16, D, n_q_loc);
+        Tensor trs = make_t(drs.ptr, DType::BF16, d_rel, n_q_loc);
+        Tensor trp = make_t(drp.ptr, DType::BF16, rel_ext, d_rel);
+        Tensor tqc = make_t(dqc.ptr, DType::BF16, D, n_q_loc, T);
+        Tensor trb = make_t(drb.ptr, DType::FP32, rel_ext, n_q_loc, T);
+        Tensor tor = make_t(dout_r.ptr, DType::BF16, n_q_loc * D, T);
+        Tensor tof = make_t(dout_f.ptr, DType::BF16, n_q_loc * D, T);
+        Tensor tog = make_t(dout_g.ptr, DType::BF16, n_q_loc * D, T);
+
+        ops::Inkling2AttnSconvArgs sc_r{};
+        sc_r.is_dynamic     = !is_local;
+        sc_r.k_weight       = dksw.ptr;
+        sc_r.v_weight       = dvsw.ptr;
+        sc_r.k_dyn          = is_local ? nullptr : dkd_r.ptr;
+        sc_r.v_dyn          = is_local ? nullptr : dvd_r.ptr;
+        sc_r.k_state_pool   = static_cast<float*>(dst_r.ptr) + k_off;
+        sc_r.v_state_pool   = static_cast<float*>(dst_r.ptr) + v_off;
+        sc_r.k_verify_pool  = is_ver ? (static_cast<float*>(dver_r.ptr) + k_off) : nullptr;
+        sc_r.v_verify_pool  = is_ver ? (static_cast<float*>(dver_r.ptr) + v_off) : nullptr;
+        sc_r.lane_stride    = lane_stride;
+        sc_r.q_per_lane     = Q;
+        sc_r.max_verify_len = 8;
+
+        // Reference: unfused QKV + attn_prologue + attn_decode_verify
+        if (is_local) {
+            ops::inkling2_bf16_linear_triple(tx, twq, tqgrs_r, tx, twk, tk_r, tx, twv, tv_r, stream);
+        } else {
+            ops::inkling2_bf16_linear_5way(tx, twq, tqgrs_r, tx, twk, tk_r, tx, twv, tv_r,
+                                           tx, twkd, tkd_r, tx, twvd, tvd_r, stream);
+        }
+        ops::inkling2_attn_prologue(tqgrs_r, tk_r, tv_r, tqs, trs, trp,
+                                    static_cast<const std::int32_t*>(dpos.ptr),
+                                    static_cast<const std::int32_t*>(dtl.ptr), T, n_q_loc, n_kv_loc,
+                                    kv_r, is_local, 8.0f, 8.0f, 8.0f, 0.25f, 1e-6f, tqc, trb,
+                                    stream, &sc_r);
+        ops::inkling2_attn_decode_verify(tqc, tqgrs_r, trb, kv_r,
+                                         static_cast<const std::int32_t*>(dbl.ptr),
+                                         static_cast<const std::int32_t*>(dpos.ptr), B, Q, n_q_loc,
+                                         n_kv_loc, 1024, static_cast<float*>(dsplit.ptr), 16, tor,
+                                         stream, static_cast<std::int32_t*>(dsdone.ptr));
+
+        // Fused Batch 2: QKV+KV-write + 8w inline-prologue attention (ZERO attn_prologue launch!)
+        ops::Inkling2QkvKvWriteArgs kw{};
+        kw.kv                  = kv_f;
+        kw.sconv               = sc_r;
+        kw.sconv.k_dyn         = is_local ? nullptr : dkd_f.ptr;
+        kw.sconv.v_dyn         = is_local ? nullptr : dvd_f.ptr;
+        kw.sconv.k_state_pool  = static_cast<float*>(dst_f.ptr) + k_off;
+        kw.sconv.v_state_pool  = static_cast<float*>(dst_f.ptr) + v_off;
+        kw.sconv.k_verify_pool = is_ver ? (static_cast<float*>(dver_f.ptr) + k_off) : nullptr;
+        kw.sconv.v_verify_pool = is_ver ? (static_cast<float*>(dver_f.ptr) + v_off) : nullptr;
+        kw.positions           = static_cast<const std::int32_t*>(dpos.ptr);
+        kw.tok_lanes           = static_cast<const std::int32_t*>(dtl.ptr);
+        kw.kv_done             = static_cast<std::int32_t*>(dkdone.ptr);
+        kw.num_kv_heads        = n_kv_loc;
+        kw.qk_clip_threshold   = 8.0f;
+        kw.eps                 = 1e-6f;
+
+        ops::Inkling2AttnFusedPrologueArgs fp{};
+        fp.q_clip_scale       = dqs.ptr;
+        fp.rel_clip_scale     = drs.ptr;
+        fp.rel_logits_proj    = drp.ptr;
+        fp.qk_clip_threshold  = 8.0f;
+        fp.rel_clip_threshold = 8.0f;
+        fp.log_floor          = 8.0f;
+        fp.log_alpha          = 0.25f;
+        fp.eps                = 1e-6f;
+
+        if (is_local) {
+            ops::inkling2_bf16_linear_triple(tx, twq, tqgrs_f, tx, twk, tk_f, tx, twv, tv_f, stream, &kw);
+        } else {
+            ops::inkling2_bf16_linear_5way(tx, twq, tqgrs_f, tx, twk, tk_f, tx, twv, tv_f,
+                                           tx, twkd, tkd_f, tx, twvd, tvd_f, stream, &kw);
+        }
+        ops::inkling2_attn_decode_verify(tqc, tqgrs_f, trb, kv_f,
+                                         static_cast<const std::int32_t*>(dbl.ptr),
+                                         static_cast<const std::int32_t*>(dpos.ptr), B, Q, n_q_loc,
+                                         n_kv_loc, 1024, static_cast<float*>(dsplit.ptr), 16, tof,
+                                         stream, static_cast<std::int32_t*>(dsdone.ptr), &fp);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (int v : dkdone.download<std::int32_t>(n_kv_loc)) {
+            if (v != 0) { throw std::runtime_error("QKV fused kv_done not reset to 0"); }
+        }
+        for (int v : dsdone.download<std::int32_t>(T * n_q_loc)) {
+            if (v != 0) { throw std::runtime_error("Attn 8w fused split_done not reset to 0"); }
+        }
+        if (dst_r.download<std::uint32_t>(B * lane_stride) != dst_f.download<std::uint32_t>(B * lane_stride)) {
+            throw std::runtime_error("QKV fused KV-write state bit mismatch");
+        }
+        if (is_ver && dver_r.download<std::uint32_t>(B * 8 * lane_stride) !=
+                          dver_f.download<std::uint32_t>(B * 8 * lane_stride)) {
+            throw std::runtime_error("QKV fused KV-write verify state bit mismatch");
+        }
+        if (is_local) {
+            if (drk_r.download<std::uint16_t>(ring_sz) != drk_f.download<std::uint16_t>(ring_sz) ||
+                drv_r.download<std::uint16_t>(ring_sz) != drv_f.download<std::uint16_t>(ring_sz)) {
+                throw std::runtime_error("QKV fused local ring KV bit mismatch");
+            }
+        } else {
+            if (dpk_r.download<std::uint16_t>(page_sz) != dpk_f.download<std::uint16_t>(page_sz) ||
+                dpv_r.download<std::uint16_t>(page_sz) != dpv_f.download<std::uint16_t>(page_sz)) {
+                throw std::runtime_error("QKV fused global paged KV bit mismatch");
+            }
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "Wave8 Fused QKV+KV+8wAttn (%s B=%d Q=%d K=%d)",
+                      is_local ? "SWA" : "Full", B, Q, total_k);
+        check_close(lbl, to_f64_from_bf16(dout_r.download<std::uint16_t>(T * n_q_loc * D)),
+                    to_f64_from_bf16(dout_f.download<std::uint16_t>(T * n_q_loc * D)), 1.5e-2, 1.5e-2);
+
+        // CUDA Graph capture & 4-rep replay on case 3 (global verify T=4) and case 0 (local decode T=1)
+        if (case_id == 0 || case_id == 3) {
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            if (is_local) {
+                ops::inkling2_bf16_linear_triple(tx, twq, tqgrs_f, tx, twk, tk_f, tx, twv, tv_f, stream, &kw);
+            } else {
+                ops::inkling2_bf16_linear_5way(tx, twq, tqgrs_f, tx, twk, tk_f, tx, twv, tv_f,
+                                               tx, twkd, tkd_f, tx, twvd, tvd_f, stream, &kw);
+            }
+            ops::inkling2_attn_decode_verify(tqc, tqgrs_f, trb, kv_f,
+                                             static_cast<const std::int32_t*>(dbl.ptr),
+                                             static_cast<const std::int32_t*>(dpos.ptr), B, Q, n_q_loc,
+                                             n_kv_loc, 1024, static_cast<float*>(dsplit.ptr), 16, tog,
+                                             stream, static_cast<std::int32_t*>(dsdone.ptr), &fp);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            for (int rep = 0; rep < 4; ++rep) {
+                CUDA_CHECK(cudaMemcpyAsync(dst_f.ptr, hst.data(), hst.size() * 4,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaGraphLaunch(ge, stream));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (dout_f.download<std::uint16_t>(T * n_q_loc * D) !=
+                dout_g.download<std::uint16_t>(T * n_q_loc * D)) {
+                throw std::runtime_error("Wave8 Fused QKV+KV+8wAttn Graph replay bit mismatch");
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            std::printf("  [PASS] %s Graph 4x (bit-exact)\n", lbl);
+        }
+    }
 }
 
 // ============================================================================
@@ -2340,9 +2590,9 @@ void test_sparse_moe(cudaStream_t stream) {
             std::printf("  [PASS] moe_router_fused T=1 Bitonic exact tie-break\n");
         }
 
-        // Wave 6e: Group C (attn_res_moe_router_fused) across S=1,4,5 x prep_mode=0,2 x T=1,4
+        // Wave 6e / 8b: Group C (attn_res_moe_router_fused) across S=1,4,5 x prep_mode=0,2 x T=1..4
         //          including end-to-end moe_mxfp8_forward(..., skip_prep=true)!
-        for (int t_case : {1, 4}) {
+        for (int t_case : {1, 2, 3, 4}) {
             for (int s_case : {1, 4, 5}) {
                 for (int pm : {0, 2}) {
                     const float eps = 1e-6f;
@@ -2392,7 +2642,7 @@ void test_sparse_moe(cudaStream_t stream) {
                         CUDA_CHECK(cudaStreamSynchronize(stream));
                     }
 
-                    char lbl[96];
+                    char lbl[128];
                     std::snprintf(lbl, sizeof(lbl), "GroupC attn_res_moe_router T=%d S=%d pm=%d",
                                   t_case, s_case, pm);
                     check_close(lbl, to_f64_from_bf16(dmlp_r.download<std::uint16_t>(t_case * H)),
@@ -2418,7 +2668,7 @@ void test_sparse_moe(cudaStream_t stream) {
             dcdone.zero();
             auto* ctrl_bar = static_cast<std::int32_t*>(dcdone.ptr);
 
-            for (int t_case : {1, 4}) {
+            for (int t_case : {1, 2, 3, 4}) {
                 for (int s_case : {1, 4, 5}) {
                     for (int pm : {0, 2}) {
                         std::vector<DevBuf> dsrc;
@@ -2500,22 +2750,24 @@ void test_sparse_moe(cudaStream_t stream) {
                         }
 
                         // Mixed 72-CTA Group B + 64-CTA Group D on SAME ctrl_bar inside 16-rep CUDA Graph!
-                        if (t_case == 1 && s_case == 5 && pm == 2) {
-                            DevBuf dcpq(4 * H * 4), dmsg0(H * 2), dmsg1(H * 2), dmsg2(H * 2), dmsg3(H * 2);
-                            DevBuf dc0(H * 2), dz3(3 * 2 * H * 2), dh3(3 * 64 * 2), dgf3(3 * 2 * H * 2);
-                            DevBuf do0(H * 2), do1(H * 2), do2(H * 2);
+                        if ((t_case == 1 || t_case == 4) && s_case == 5 && pm == 2) {
+                            DevBuf dcpq(4 * H * 4), dmsg0(t_case * H * 2), dmsg1(t_case * H * 2),
+                                dmsg2(t_case * H * 2), dmsg3(t_case * H * 2);
+                            DevBuf dc0(t_case * H * 2), dz3(3 * t_case * 2 * H * 2),
+                                dh3(3 * t_case * 64 * 2), dgf3(3 * t_case * 2 * H * 2);
+                            DevBuf do0(t_case * H * 2), do1(t_case * H * 2), do2(t_case * H * 2);
                             dcpq.upload(rand_f32(rng, 4 * H, 0.5f));
                             const void* bptrs[2] = {sptrs[0], sptrs[1]};
                             void* mptrs[4]       = {dmsg0.ptr, dmsg1.ptr, dmsg2.ptr, dmsg3.ptr};
                             void* cptrs[1]       = {dc0.ptr};
-                            Tensor tcpq = make_t(dcpq.ptr, DType::FP32, H, 4);
-                            Tensor tz3  = make_t(dz3.ptr, DType::BF16, 2 * H, 3);
-                            Tensor th3  = make_t(dh3.ptr, DType::BF16, 64, 3);
-                            Tensor tgf3 = make_t(dgf3.ptr, DType::BF16, 2 * H, 3);
-                            Tensor to0  = make_t(do0.ptr, DType::BF16, H, 1);
-                            Tensor to1  = make_t(do1.ptr, DType::BF16, H, 1);
-                            Tensor to2  = make_t(do2.ptr, DType::BF16, H, 1);
-                            Tensor tmsg3 = make_t(dmsg3.ptr, DType::BF16, H, 1);
+                            Tensor tcpq  = make_t(dcpq.ptr, DType::FP32, H, 4);
+                            Tensor tz3   = make_t(dz3.ptr, DType::BF16, 2 * H, 3 * t_case);
+                            Tensor th3   = make_t(dh3.ptr, DType::BF16, 64, 3 * t_case);
+                            Tensor tgf3  = make_t(dgf3.ptr, DType::BF16, 2 * H, 3 * t_case);
+                            Tensor to0   = make_t(do0.ptr, DType::BF16, H, t_case);
+                            Tensor to1   = make_t(do1.ptr, DType::BF16, H, t_case);
+                            Tensor to2   = make_t(do2.ptr, DType::BF16, H, t_case);
+                            Tensor tmsg3 = make_t(dmsg3.ptr, DType::BF16, H, t_case);
 
                             // Run once eager to get reference outputs for the chained pair
                             ops::inkling2_attn_res_pair_loop_ctrl_qkv_fused(
@@ -2526,9 +2778,9 @@ void test_sparse_moe(cudaStream_t stream) {
                                 sptrs, 5, tq, tmsg3, tdn, tgf, tnw, trw, trb, 8.0f, eps,
                                 tcur, tz, th, tgfs, ctrl_bar, tmf, sc, stream, 2);
                             CUDA_CHECK(cudaStreamSynchronize(stream));
-                            auto ref_o0  = do0.download<std::uint16_t>(H);
-                            auto ref_mlp = dmlp_f.download<std::uint16_t>(H);
-                            auto ref_id2 = d_tids.download<std::int32_t>(8);
+                            auto ref_o0  = do0.download<std::uint16_t>(t_case * H);
+                            auto ref_mlp = dmlp_f.download<std::uint16_t>(t_case * H);
+                            auto ref_id2 = d_tids.download<std::int32_t>(t_case * 8);
 
                             cudaGraph_t g = nullptr;
                             cudaGraphExec_t gexec = nullptr;
@@ -2546,14 +2798,14 @@ void test_sparse_moe(cudaStream_t stream) {
                                 CUDA_CHECK(cudaGraphLaunch(gexec, stream));
                             }
                             CUDA_CHECK(cudaStreamSynchronize(stream));
-                            if (do0.download<std::uint16_t>(H) != ref_o0 ||
-                                dmlp_f.download<std::uint16_t>(H) != ref_mlp ||
-                                d_tids.download<std::int32_t>(8) != ref_id2) {
+                            if (do0.download<std::uint16_t>(t_case * H) != ref_o0 ||
+                                dmlp_f.download<std::uint16_t>(t_case * H) != ref_mlp ||
+                                d_tids.download<std::int32_t>(t_case * 8) != ref_id2) {
                                 throw std::runtime_error("Mixed GroupB(72)+GroupD(64) CUDA Graph 16-rep mismatch");
                             }
                             CUDA_CHECK(cudaGraphExecDestroy(gexec));
                             CUDA_CHECK(cudaGraphDestroy(g));
-                            std::printf("  [PASS] Mixed GroupB(72-CTA) + GroupD(64-CTA) shared ctrl_done 16-rep CUDA Graph\n");
+                            std::printf("  [PASS] Mixed GroupB(72-CTA) + GroupD(64-CTA) T=%d shared ctrl_done 16-rep CUDA Graph\n", t_case);
                         }
                     }
                 }
@@ -3445,6 +3697,573 @@ void test_tp2_fused_ar_sconv() {
             CUDA_CHECK(cudaSetDevice(0));
             CUDA_CHECK(cudaGraphExecDestroy(e_f));
             CUDA_CHECK(cudaGraphDestroy(g_f));
+        }
+    }
+
+    // 3. Wave 8 Batch 2: o_proj + TP2 AR + attn_sconv for Small-T (Decode B=2,4 & Verify B=1, V=3,4!)
+    if (ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(0) &&
+        ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(1)) {
+        constexpr int kMaxB = 4, kMaxV = 8;
+        RankBuf dx_s[2], dres_s[2], dbs_s[2], dbdb_s[2], dbdf_s[2], dtmp_s[2];
+        RankBuf dob_s[2], dof_s[2], dstb_s[2], dstf_s[2], dverb_s[2], dverf_s[2], dln_s[2];
+        for (int r = 0; r < 2; ++r) {
+            dx_s[r]    = RankBuf(r, kMaxB * K * 2);
+            dres_s[r]  = RankBuf(r, kMaxB * H * 2);
+            dbs_s[r]   = RankBuf(r, kMaxB * H * 2);
+            dbdb_s[r]  = RankBuf(r, kMaxB * H * 2);
+            dbdf_s[r]  = RankBuf(r, kMaxB * H * 2);
+            dtmp_s[r]  = RankBuf(r, kMaxB * H * 2);
+            dob_s[r]   = RankBuf(r, kMaxB * H * 2);
+            dof_s[r]   = RankBuf(r, kMaxB * H * 2);
+            dstb_s[r]  = RankBuf(r, kMaxB * kLaneStride * 4);
+            dstf_s[r]  = RankBuf(r, kMaxB * kLaneStride * 4);
+            dverb_s[r] = RankBuf(r, kMaxV * kLaneStride * 4);
+            dverf_s[r] = RankBuf(r, kMaxV * kLaneStride * 4);
+            dln_s[r]   = RankBuf(r, kMaxB * 4);
+            CUDA_CHECK(cudaSetDevice(r));
+            auto hst = rand_f32(rng, kMaxB * kLaneStride, 0.5f);
+            CUDA_CHECK(cudaMemcpy(dstb_s[r].p, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dstf_s[r].p, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(dverb_s[r].p, 0, kMaxV * kLaneStride * 4));
+            CUDA_CHECK(cudaMemset(dverf_s[r].p, 0, kMaxV * kLaneStride * 4));
+        }
+
+        struct SmallTCase { int T; int B; bool is_ver; bool is_blk; };
+        const SmallTCase cases[] = {
+            {3, 1, true,  false},
+            {4, 1, true,  true},
+            {2, 2, false, false},
+            {4, 4, false, true},
+        };
+        for (const auto& tc : cases) {
+            std::vector<std::int32_t> hln(tc.B);
+            for (int b = 0; b < tc.B; ++b) { hln[b] = b; }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaMemcpy(dln_s[r].p, hln.data(), tc.B * 4, cudaMemcpyHostToDevice));
+            }
+            cudaGraph_t g_f = nullptr; cudaGraphExec_t e_f = nullptr;
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamBeginCapture(st[0], cudaStreamCaptureModeRelaxed));
+            CUDA_CHECK(cudaEventRecord(ev01, st[0]));
+            CUDA_CHECK(cudaStreamWaitEvent(st[1], ev01, 0));
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                Tensor tx = make_t(dx_s[r].p, DType::BF16, K, tc.T);
+                Tensor tw = make_t(dw_o[r].p, DType::BF16, K, H);
+                Tensor to = make_t(dof_s[r].p, DType::BF16, H, tc.T);
+                ops::Inkling2Tp2ArSconvArgs ar{};
+                ar.pkt_local      = pkt_fus[r].p;
+                ar.pkt_peer       = pkt_fus[1 - r].p;
+                ar.sconv_weight   = dsw[r].p;
+                ar.state_pool     = static_cast<float*>(dstf_s[r].p);
+                ar.verify_pool    = tc.is_ver ? static_cast<float*>(dverf_s[r].p) : nullptr;
+                ar.lane_ids       = static_cast<const std::int32_t*>(dln_s[r].p);
+                ar.lane_stride    = kLaneStride;
+                ar.max_verify_len = kMaxV;
+                if (tc.is_blk) { ar.block_copy_src = dbs_s[r].p; ar.block_copy_dst = dbdf_s[r].p; }
+                else { ar.residual_add = dres_s[r].p; }
+                ops::inkling2_bf16_linear_tp2_ar_sconv_small_t(tx, tw, ar, tc.B, to, st[r]);
+            }
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaEventRecord(ev10, st[1]));
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamWaitEvent(st[0], ev10, 0));
+            CUDA_CHECK(cudaStreamEndCapture(st[0], &g_f));
+            CUDA_CHECK(cudaGraphInstantiate(&e_f, g_f, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphUpload(e_f, st[0]));
+
+            for (int rep = 0; rep < 4; ++rep) {
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    auto hx   = rand_bf16(rng, tc.T * K, 0.5f);
+                    auto hres = rand_bf16(rng, tc.T * H, 0.4f);
+                    auto hblk = rand_bf16(rng, tc.T * H, 0.4f);
+                    CUDA_CHECK(cudaMemcpy(dx_s[r].p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dres_s[r].p, hres.data(), hres.size() * 2, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dbs_s[r].p, hblk.data(), hblk.size() * 2, cudaMemcpyHostToDevice));
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    Tensor tx   = make_t(dx_s[r].p, DType::BF16, K, tc.T);
+                    Tensor tw   = make_t(dw_o[r].p, DType::BF16, K, H);
+                    Tensor tt   = make_t(dtmp_s[r].p, DType::BF16, H, tc.T);
+                    Tensor tsw  = make_t(dsw[r].p, DType::BF16, 4, H);
+                    Tensor to   = make_t(dob_s[r].p, DType::BF16, H, tc.T);
+                    Tensor tres = make_t(dres_s[r].p, DType::BF16, H, tc.T);
+                    Tensor tbs  = make_t(dbs_s[r].p, DType::BF16, H, tc.T);
+                    Tensor tbd  = make_t(dbdb_s[r].p, DType::BF16, H, tc.T);
+                    ops::inkling2_bf16_linear(tx, tw, tt, st[r]);
+                    if (tc.is_ver) {
+                        ops::inkling2_tp2_packet_allreduce_sconv_verify(
+                            tt, pkt_base[r].p, pkt_base[1 - r].p, kBaseEpochBytes, tsw,
+                            static_cast<const float*>(dstb_s[r].p), static_cast<float*>(dverb_s[r].p),
+                            static_cast<const std::int32_t*>(dln_s[r].p), 1, tc.T, kLaneStride,
+                            kMaxV, to, tc.is_blk ? nullptr : &tres, tc.is_blk ? &tbs : nullptr,
+                            tc.is_blk ? &tbd : nullptr, st[r]);
+                    } else {
+                        ops::inkling2_tp2_packet_allreduce_sconv_decode(
+                            tt, pkt_base[r].p, pkt_base[1 - r].p, kBaseEpochBytes, tsw,
+                            static_cast<float*>(dstb_s[r].p),
+                            static_cast<const std::int32_t*>(dln_s[r].p), tc.B, kLaneStride, to,
+                            tc.is_blk ? nullptr : &tres, tc.is_blk ? &tbs : nullptr,
+                            tc.is_blk ? &tbd : nullptr, st[r]);
+                    }
+                }
+                CUDA_CHECK(cudaSetDevice(0));
+                CUDA_CHECK(cudaGraphLaunch(e_f, st[0]));
+                for (int r = 0; r < 2; ++r) { CUDA_CHECK(cudaSetDevice(r)); CUDA_CHECK(cudaStreamSynchronize(st[r])); }
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                std::vector<std::uint16_t> ob(tc.T * H), of(tc.T * H);
+                CUDA_CHECK(cudaMemcpy(ob.data(), dob_s[r].p, tc.T * H * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(of.data(), dof_s[r].p, tc.T * H * 2, cudaMemcpyDeviceToHost));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "tp2_oproj_ar_sconv_small_t(%s T=%d blk=%d r=%d) out",
+                              tc.is_ver ? "ver" : "dec", tc.T, tc.is_blk ? 1 : 0, r);
+                assert_u16_exact(lbl, ob, of);
+                if (tc.is_ver) {
+                    std::vector<std::uint32_t> vb(tc.T * kLaneStride), vf(tc.T * kLaneStride);
+                    CUDA_CHECK(cudaMemcpy(vb.data(), dverb_s[r].p, tc.T * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(vf.data(), dverf_s[r].p, tc.T * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    std::snprintf(lbl, sizeof(lbl), "tp2_oproj_ar_sconv_small_t(ver T=%d r=%d) vstate", tc.T, r);
+                    assert_u32_exact(lbl, vb, vf);
+                } else {
+                    std::vector<std::uint32_t> sb(tc.B * kLaneStride), sf(tc.B * kLaneStride);
+                    CUDA_CHECK(cudaMemcpy(sb.data(), dstb_s[r].p, tc.B * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(sf.data(), dstf_s[r].p, tc.B * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    std::snprintf(lbl, sizeof(lbl), "tp2_oproj_ar_sconv_small_t(dec B=%d r=%d) state", tc.B, r);
+                    assert_u32_exact(lbl, sb, sf);
+                }
+                if (tc.is_blk) {
+                    std::vector<std::uint16_t> bb(tc.T * H), bf(tc.T * H);
+                    CUDA_CHECK(cudaMemcpy(bb.data(), dbdb_s[r].p, tc.T * H * 2, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(bf.data(), dbdf_s[r].p, tc.T * H * 2, cudaMemcpyDeviceToHost));
+                    std::snprintf(lbl, sizeof(lbl), "tp2_oproj_ar_sconv_small_t(T=%d blk=1 r=%d) copy", tc.T, r);
+                    assert_u16_exact(lbl, bb, bf);
+                }
+            }
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaGraphExecDestroy(e_f));
+            CUDA_CHECK(cudaGraphDestroy(g_f));
+        }
+    } else {
+        std::printf("  [SKIP] tp2_oproj_ar_sconv_small_t occupancy < 288\n");
+    }
+
+    // 4. Wave 8 Batch 3: NVFP4 & MXFP8 Small-T MoE w2 + TP2 AR + mlp_sconv (2-GPU Peer-Capture Graph!)
+    if (ops::inkling2_can_fuse_tp2_ar_sconv_small_t_moe(0) &&
+        ops::inkling2_can_fuse_tp2_ar_sconv_small_t_moe(1)) {
+        constexpr int kMaxB = 4, kMaxV = 8;
+        const std::size_t nv_w13c_sz = static_cast<std::size_t>(E) * 1152 * 1152;
+        const std::size_t nv_w13s_sz = static_cast<std::size_t>(E) * 1152 * 144;
+        const std::size_t nv_w2c_sz  = static_cast<std::size_t>(E) * H * 288;
+        const std::size_t nv_w2s_sz  = static_cast<std::size_t>(E) * H * 36;
+        const std::size_t mx_w13c_sz = static_cast<std::size_t>(E) * 1152 * 2304;
+        const std::size_t mx_w13s_sz = static_cast<std::size_t>(E) * 1152 * 72;
+        const std::size_t mx_w2c_sz  = static_cast<std::size_t>(E) * H * 576;
+        const std::size_t mx_w2s_sz  = static_cast<std::size_t>(E) * H * 18;
+
+        RankBuf dxm[2], drl[2], drb[2], dtids[2], dtw[2], dec[2], deo[2], dsp[2], dae[2], dna[2];
+        RankBuf dinter[2], dacc[2], dres_m[2], dtmp_m[2], dob_m[2], dof_m[2];
+        RankBuf dstb_m[2], dstf_m[2], dverb_m[2], dverf_m[2], dln_m[2];
+        RankBuf d_nv13c[2], d_nv13s[2], d_nv13a[2], d_nv13d[2], d_nv2c[2], d_nv2s[2], d_nv2a[2], d_nv2d[2];
+        RankBuf d_mx13c[2], d_mx13s[2], d_mx2c[2], d_mx2s[2];
+        ops::Inkling2MoeScratch sc[2]{};
+
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(r));
+            ops::inkling2_ensure_moe_scratch(r, 16);
+            dxm[r]    = RankBuf(r, kMaxB * H * 2);
+            drl[r]    = RankBuf(r, kMaxB * E * 4);
+            drb[r]    = RankBuf(r, E * 4);
+            dtids[r]  = RankBuf(r, kMaxB * 8 * 4);
+            dtw[r]    = RankBuf(r, kMaxB * 8 * 4);
+            dec[r]    = RankBuf(r, E * 4);
+            deo[r]    = RankBuf(r, (E + 1) * 4);
+            dsp[r]    = RankBuf(r, kMaxB * 8 * 4);
+            dae[r]    = RankBuf(r, E * 4);
+            dna[r]    = RankBuf(r, 4);
+            dinter[r] = RankBuf(r, kMaxB * 8 * I_slab * 2);
+            dacc[r]   = RankBuf(r, kMaxB * H * 4);
+            dres_m[r] = RankBuf(r, kMaxB * H * 2);
+            dtmp_m[r] = RankBuf(r, kMaxB * H * 2);
+            dob_m[r]  = RankBuf(r, kMaxB * H * 2);
+            dof_m[r]  = RankBuf(r, kMaxB * H * 2);
+            dstb_m[r] = RankBuf(r, kMaxB * kLaneStride * 4);
+            dstf_m[r] = RankBuf(r, kMaxB * kLaneStride * 4);
+            dverb_m[r]= RankBuf(r, kMaxV * kLaneStride * 4);
+            dverf_m[r]= RankBuf(r, kMaxV * kLaneStride * 4);
+            dln_m[r]  = RankBuf(r, kMaxB * 4);
+
+            sc[r].router_logits    = static_cast<float*>(drl[r].p);
+            sc[r].topk_ids         = static_cast<std::int32_t*>(dtids[r].p);
+            sc[r].topk_weights     = static_cast<float*>(dtw[r].p);
+            sc[r].expert_counts    = static_cast<std::int32_t*>(dec[r].p);
+            sc[r].expert_offsets   = static_cast<std::int32_t*>(deo[r].p);
+            sc[r].sorted_pairs     = static_cast<std::int32_t*>(dsp[r].p);
+            sc[r].active_experts   = static_cast<std::int32_t*>(dae[r].p);
+            sc[r].num_active       = static_cast<std::int32_t*>(dna[r].p);
+            sc[r].intermediate_bf16 = dinter[r].p;
+            sc[r].accum_f32        = static_cast<float*>(dacc[r].p);
+
+            auto hst = rand_f32(rng, kMaxB * kLaneStride, 0.5f);
+            CUDA_CHECK(cudaMemcpy(dstb_m[r].p, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dstf_m[r].p, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(dverb_m[r].p, 0, kMaxV * kLaneStride * 4));
+            CUDA_CHECK(cudaMemset(dverf_m[r].p, 0, kMaxV * kLaneStride * 4));
+
+            d_nv13c[r] = RankBuf(r, nv_w13c_sz); d_nv13s[r] = RankBuf(r, nv_w13s_sz);
+            d_nv13a[r] = RankBuf(r, E * 4);      d_nv13d[r] = RankBuf(r, 4);
+            d_nv2c[r]  = RankBuf(r, nv_w2c_sz);  d_nv2s[r]  = RankBuf(r, nv_w2s_sz);
+            d_nv2a[r]  = RankBuf(r, E * 4);      d_nv2d[r]  = RankBuf(r, 4);
+            d_mx13c[r] = RankBuf(r, mx_w13c_sz); d_mx13s[r] = RankBuf(r, mx_w13s_sz);
+            d_mx2c[r]  = RankBuf(r, mx_w2c_sz);  d_mx2s[r]  = RankBuf(r, mx_w2s_sz);
+
+            CUDA_CHECK(cudaMemset(d_nv13c[r].p, 0x25 + r * 7, nv_w13c_sz));
+            CUDA_CHECK(cudaMemset(d_nv13s[r].p, 0x34, nv_w13s_sz));
+            CUDA_CHECK(cudaMemset(d_nv2c[r].p, 0x31 + r * 5, nv_w2c_sz));
+            CUDA_CHECK(cudaMemset(d_nv2s[r].p, 0x32, nv_w2s_sz));
+            std::vector<float> ha(E, 0.12f + 0.03f * r); float hd = 448.0f * 6.0f;
+            CUDA_CHECK(cudaMemcpy(d_nv13a[r].p, ha.data(), E * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_nv13d[r].p, &hd, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_nv2a[r].p, ha.data(), E * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_nv2d[r].p, &hd, 4, cudaMemcpyHostToDevice));
+
+            CUDA_CHECK(cudaMemset(d_mx13c[r].p, 0x32 + r * 3, mx_w13c_sz));
+            CUDA_CHECK(cudaMemset(d_mx13s[r].p, 120, mx_w13s_sz));
+            CUDA_CHECK(cudaMemset(d_mx2c[r].p, 0x31 + r * 4, mx_w2c_sz));
+            CUDA_CHECK(cudaMemset(d_mx2s[r].p, 120, mx_w2s_sz));
+        }
+
+        struct MoeSmallTCase { int T; int B; bool is_ver; int is_mx; };
+        const MoeSmallTCase mcases[] = {
+            {3, 1, true,  0},
+            {4, 1, true,  0},
+            {4, 4, false, 0},
+            {4, 1, true,  1},
+            {2, 2, false, 1},
+        };
+        for (const auto& mc : mcases) {
+            std::vector<std::int32_t> hln(mc.B);
+            for (int b = 0; b < mc.B; ++b) { hln[b] = b; }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaMemcpy(dln_m[r].p, hln.data(), mc.B * 4, cudaMemcpyHostToDevice));
+            }
+            cudaGraph_t g_f = nullptr; cudaGraphExec_t e_f = nullptr;
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamBeginCapture(st[0], cudaStreamCaptureModeRelaxed));
+            CUDA_CHECK(cudaEventRecord(ev01, st[0]));
+            CUDA_CHECK(cudaStreamWaitEvent(st[1], ev01, 0));
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                Tensor tx = make_t(dxm[r].p, DType::BF16, H, mc.T);
+                Tensor to = make_t(dof_m[r].p, DType::BF16, H, mc.T);
+                ops::Inkling2Tp2ArSconvArgs ar{};
+                ar.pkt_local      = pkt_fus[r].p;
+                ar.pkt_peer       = pkt_fus[1 - r].p;
+                ar.sconv_weight   = dsw[r].p;
+                ar.state_pool     = static_cast<float*>(dstf_m[r].p);
+                ar.verify_pool    = mc.is_ver ? static_cast<float*>(dverf_m[r].p) : nullptr;
+                ar.lane_ids       = static_cast<const std::int32_t*>(dln_m[r].p);
+                ar.lane_stride    = kLaneStride;
+                ar.max_verify_len = kMaxV;
+                ar.residual_add   = dres_m[r].p;
+                if (!mc.is_mx) {
+                    ops::inkling2_moe_nvfp4_forward(
+                        tx, d_nv13c[r].p, d_nv13s[r].p, static_cast<const float*>(d_nv13a[r].p),
+                        static_cast<const float*>(d_nv13d[r].p), d_nv2c[r].p, d_nv2s[r].p,
+                        static_cast<const float*>(d_nv2a[r].p),
+                        static_cast<const float*>(d_nv2d[r].p), 1, 4.0f, 25.0f, sc[r], to, st[r],
+                        false, false, &ar);
+                } else {
+                    ops::inkling2_moe_mxfp8_forward(
+                        tx, d_mx13c[r].p, d_mx13s[r].p, d_mx2c[r].p, d_mx2s[r].p, 1, 4.0f, 25.0f,
+                        sc[r], to, st[r], false, false, &ar);
+                }
+            }
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaEventRecord(ev10, st[1]));
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamWaitEvent(st[0], ev10, 0));
+            CUDA_CHECK(cudaStreamEndCapture(st[0], &g_f));
+            CUDA_CHECK(cudaGraphInstantiate(&e_f, g_f, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphUpload(e_f, st[0]));
+
+            for (int rep = 0; rep < 4; ++rep) {
+                // Bias experts 0..15 so m_cnt covers 1, 2, 3, and 4 collisions!
+                std::vector<float> hrl(mc.T * E, -10.0f), hrb(E, 0.0f);
+                for (int t = 0; t < mc.T; ++t) {
+                    for (int e = 0; e < 14; ++e) { hrl[t * E + e] = rand_f32(rng, 1, 2.0f)[0]; }
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    auto hx   = rand_bf16(rng, mc.T * H, 0.35f);
+                    auto hres = rand_bf16(rng, mc.T * H, 0.4f);
+                    CUDA_CHECK(cudaMemcpy(dxm[r].p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dres_m[r].p, hres.data(), hres.size() * 2, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(drl[r].p, hrl.data(), hrl.size() * 4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(drb[r].p, hrb.data(), hrb.size() * 4, cudaMemcpyHostToDevice));
+                    Tensor trl = make_t(drl[r].p, DType::FP32, E, mc.T);
+                    Tensor trb = make_t(drb[r].p, DType::FP32, E);
+                    ops::inkling2_moe_route(trl, trb, 8.0f, sc[r], mc.T, st[r]);
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    Tensor tx   = make_t(dxm[r].p, DType::BF16, H, mc.T);
+                    Tensor tt   = make_t(dtmp_m[r].p, DType::BF16, H, mc.T);
+                    Tensor tsw  = make_t(dsw[r].p, DType::BF16, 4, H);
+                    Tensor to   = make_t(dob_m[r].p, DType::BF16, H, mc.T);
+                    Tensor tres = make_t(dres_m[r].p, DType::BF16, H, mc.T);
+                    if (!mc.is_mx) {
+                        ops::inkling2_moe_nvfp4_forward(
+                            tx, d_nv13c[r].p, d_nv13s[r].p, static_cast<const float*>(d_nv13a[r].p),
+                            static_cast<const float*>(d_nv13d[r].p), d_nv2c[r].p, d_nv2s[r].p,
+                            static_cast<const float*>(d_nv2a[r].p),
+                            static_cast<const float*>(d_nv2d[r].p), 1, 4.0f, 25.0f, sc[r], tt,
+                            st[r], false, false, nullptr);
+                    } else {
+                        ops::inkling2_moe_mxfp8_forward(
+                            tx, d_mx13c[r].p, d_mx13s[r].p, d_mx2c[r].p, d_mx2s[r].p, 1, 4.0f,
+                            25.0f, sc[r], tt, st[r], false, false, nullptr);
+                    }
+                    if (mc.is_ver) {
+                        ops::inkling2_tp2_packet_allreduce_sconv_verify(
+                            tt, pkt_base[r].p, pkt_base[1 - r].p, kBaseEpochBytes, tsw,
+                            static_cast<const float*>(dstb_m[r].p), static_cast<float*>(dverb_m[r].p),
+                            static_cast<const std::int32_t*>(dln_m[r].p), 1, mc.T, kLaneStride,
+                            kMaxV, to, &tres, nullptr, nullptr, st[r]);
+                    } else {
+                        ops::inkling2_tp2_packet_allreduce_sconv_decode(
+                            tt, pkt_base[r].p, pkt_base[1 - r].p, kBaseEpochBytes, tsw,
+                            static_cast<float*>(dstb_m[r].p),
+                            static_cast<const std::int32_t*>(dln_m[r].p), mc.B, kLaneStride, to,
+                            &tres, nullptr, nullptr, st[r]);
+                    }
+                }
+                CUDA_CHECK(cudaSetDevice(0));
+                CUDA_CHECK(cudaGraphLaunch(e_f, st[0]));
+                for (int r = 0; r < 2; ++r) { CUDA_CHECK(cudaSetDevice(r)); CUDA_CHECK(cudaStreamSynchronize(st[r])); }
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                std::vector<std::uint16_t> ob(mc.T * H), of(mc.T * H);
+                CUDA_CHECK(cudaMemcpy(ob.data(), dob_m[r].p, mc.T * H * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(of.data(), dof_m[r].p, mc.T * H * 2, cudaMemcpyDeviceToHost));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "tp2_moe_%s_small_t_w2_ar(%s T=%d r=%d) out",
+                              mc.is_mx ? "mxfp8" : "nvfp4", mc.is_ver ? "ver" : "dec", mc.T, r);
+                check_close(lbl, to_f64_from_bf16(ob), to_f64_from_bf16(of), 2e-2, 2e-2);
+                if (mc.is_ver) {
+                    std::vector<float> vb(mc.T * kLaneStride), vf(mc.T * kLaneStride);
+                    CUDA_CHECK(cudaMemcpy(vb.data(), dverb_m[r].p, mc.T * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(vf.data(), dverf_m[r].p, mc.T * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    std::snprintf(lbl, sizeof(lbl), "tp2_moe_%s_small_t_w2_ar(ver T=%d r=%d) vstate",
+                                  mc.is_mx ? "mxfp8" : "nvfp4", mc.T, r);
+                    check_close(lbl, to_f64_from_f32(vb), to_f64_from_f32(vf), 2e-2, 2e-2);
+                } else {
+                    std::vector<float> sb(mc.B * kLaneStride), sf(mc.B * kLaneStride);
+                    CUDA_CHECK(cudaMemcpy(sb.data(), dstb_m[r].p, mc.B * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(sf.data(), dstf_m[r].p, mc.B * kLaneStride * 4, cudaMemcpyDeviceToHost));
+                    std::snprintf(lbl, sizeof(lbl), "tp2_moe_%s_small_t_w2_ar(dec B=%d r=%d) state",
+                                  mc.is_mx ? "mxfp8" : "nvfp4", mc.B, r);
+                    check_close(lbl, to_f64_from_f32(sb), to_f64_from_f32(sf), 2e-2, 2e-2);
+                }
+            }
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaGraphExecDestroy(e_f));
+            CUDA_CHECK(cudaGraphDestroy(g_f));
+        }
+    } else {
+        std::printf("  [SKIP] tp2_moe_small_t_w2_ar occupancy < 288\n");
+    }
+
+    // 5. Wave 8 Batch 4B: Fused DSpark MTP linear + TP2 Packet AR + Residual (T=2,3,4, K=1536 & 4608, Graph!)
+    if (ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(0) &&
+        ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(1)) {
+        for (int K_mtp : {1536, 4608}) {
+            for (int T_mtp : {2, 3, 4}) {
+                RankBuf dx_m[2], dw_m[2], dtmp_m[2], drb_m[2], drf_m[2];
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    dx_m[r]   = RankBuf(r, T_mtp * K_mtp * 2);
+                    dw_m[r]   = RankBuf(r, H * K_mtp * 2);
+                    dtmp_m[r] = RankBuf(r, T_mtp * H * 2);
+                    drb_m[r]  = RankBuf(r, T_mtp * H * 2);
+                    drf_m[r]  = RankBuf(r, T_mtp * H * 2);
+                    auto hw = rand_bf16(rng, H * K_mtp, 0.1f);
+                    CUDA_CHECK(cudaMemcpy(dw_m[r].p, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+                }
+                cudaGraph_t g_r = nullptr; cudaGraphExec_t e_r = nullptr;
+                CUDA_CHECK(cudaSetDevice(0));
+                CUDA_CHECK(cudaStreamBeginCapture(st[0], cudaStreamCaptureModeRelaxed));
+                CUDA_CHECK(cudaEventRecord(ev01, st[0]));
+                CUDA_CHECK(cudaStreamWaitEvent(st[1], ev01, 0));
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    Tensor tx  = make_t(dx_m[r].p, DType::BF16, K_mtp, T_mtp);
+                    Tensor tw  = make_t(dw_m[r].p, DType::BF16, K_mtp, H);
+                    Tensor trf = make_t(drf_m[r].p, DType::BF16, H, T_mtp);
+                    ops::inkling2_bf16_linear_tp2_ar_residual_small_t(
+                        tx, tw, pkt_fus[r].p, pkt_fus[1 - r].p, trf, st[r]);
+                }
+                CUDA_CHECK(cudaSetDevice(1));
+                CUDA_CHECK(cudaEventRecord(ev10, st[1]));
+                CUDA_CHECK(cudaSetDevice(0));
+                CUDA_CHECK(cudaStreamWaitEvent(st[0], ev10, 0));
+                CUDA_CHECK(cudaStreamEndCapture(st[0], &g_r));
+                CUDA_CHECK(cudaGraphInstantiate(&e_r, g_r, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphUpload(e_r, st[0]));
+
+                for (int rep = 0; rep < 4; ++rep) {
+                    for (int r = 0; r < 2; ++r) {
+                        CUDA_CHECK(cudaSetDevice(r));
+                        auto hx = rand_bf16(rng, T_mtp * K_mtp, 0.4f);
+                        auto hr = rand_bf16(rng, T_mtp * H, 0.4f);
+                        CUDA_CHECK(cudaMemcpy(dx_m[r].p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(drb_m[r].p, hr.data(), hr.size() * 2, cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(drf_m[r].p, hr.data(), hr.size() * 2, cudaMemcpyHostToDevice));
+                    }
+                    for (int r = 0; r < 2; ++r) {
+                        CUDA_CHECK(cudaSetDevice(r));
+                        Tensor tx  = make_t(dx_m[r].p, DType::BF16, K_mtp, T_mtp);
+                        Tensor tw  = make_t(dw_m[r].p, DType::BF16, K_mtp, H);
+                        Tensor tt  = make_t(dtmp_m[r].p, DType::BF16, H, T_mtp);
+                        Tensor trb = make_t(drb_m[r].p, DType::BF16, H, T_mtp);
+                        ops::inkling2_bf16_linear(tx, tw, tt, st[r]);
+                        ops::inkling2_tp2_packet_allreduce_residual(
+                            tt, pkt_base[r].p, pkt_base[1 - r].p, kBaseEpochBytes, trb, st[r]);
+                    }
+                    CUDA_CHECK(cudaSetDevice(0));
+                    CUDA_CHECK(cudaGraphLaunch(e_r, st[0]));
+                    for (int r = 0; r < 2; ++r) {
+                        CUDA_CHECK(cudaSetDevice(r));
+                        CUDA_CHECK(cudaStreamSynchronize(st[r]));
+                    }
+                }
+                for (int r = 0; r < 2; ++r) {
+                    CUDA_CHECK(cudaSetDevice(r));
+                    std::vector<std::uint16_t> ob(T_mtp * H), of(T_mtp * H);
+                    CUDA_CHECK(cudaMemcpy(ob.data(), drb_m[r].p, T_mtp * H * 2, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(of.data(), drf_m[r].p, T_mtp * H * 2, cudaMemcpyDeviceToHost));
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "tp2_bf16_linear_ar_res(K=%d T=%d r=%d)",
+                                  K_mtp, T_mtp, r);
+                    check_close(lbl, to_f64_from_bf16(ob), to_f64_from_bf16(of), 1e-2, 1e-2);
+                }
+                CUDA_CHECK(cudaSetDevice(0));
+                CUDA_CHECK(cudaGraphExecDestroy(e_r));
+                CUDA_CHECK(cudaGraphDestroy(g_r));
+            }
+        }
+    }
+
+    // Test zero-event two-epoch TP2 packet argmax with TWO INDEPENDENT per-GPU CUDA Graphs!
+    {
+        struct ArgBuf {
+            void* p = nullptr;
+            int dev = 0;
+            void alloc(int d, std::size_t n) {
+                dev = d;
+                CUDA_CHECK(cudaSetDevice(d));
+                CUDA_CHECK(cudaMalloc(&p, n));
+            }
+            ~ArgBuf() {
+                if (p) {
+                    (void)cudaSetDevice(dev);
+                    (void)cudaFree(p);
+                }
+            }
+        };
+        constexpr int kCols      = 16;
+        constexpr int kShardRows = 100512;
+        ArgBuf dval[2], did[2], dout[2], dpkt[2];
+        for (int r = 0; r < 2; ++r) {
+            dval[r].alloc(r, kCols * sizeof(float));
+            did[r].alloc(r, kCols * sizeof(std::int32_t));
+            dout[r].alloc(r, kCols * sizeof(std::int32_t));
+            dpkt[r].alloc(r, ops::kInkling2ArgmaxPktTotalBytes);
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaMemset(dpkt[r].p, 0xff, ops::kInkling2ArgmaxPktPayloadBytes));
+            CUDA_CHECK(cudaMemset(
+                static_cast<std::uint8_t*>(dpkt[r].p) + ops::kInkling2ArgmaxPktPayloadBytes, 0,
+                ops::kInkling2ArgmaxPktEpochBytes));
+        }
+
+        // Capture TWO completely independent single-device graphs (ZERO cross-GPU cudaEvents!)
+        cudaGraph_t sg[2] = {};
+        cudaGraphExec_t se[2] = {};
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaStreamBeginCapture(st[r], cudaStreamCaptureModeThreadLocal));
+            Tensor tv = make_t(dval[r].p, DType::FP32, 1, kCols);
+            Tensor ti = make_t(did[r].p, DType::I32, 1, kCols);
+            Tensor to = make_t(dout[r].p, DType::I32, kCols);
+            ops::inkling2_tp2_packet_allreduce_argmax(tv, ti, dpkt[r].p, dpkt[1 - r].p, r,
+                                                      kShardRows, to, st[r]);
+            CUDA_CHECK(cudaStreamEndCapture(st[r], &sg[r]));
+            CUDA_CHECK(cudaGraphInstantiate(&se[r], sg[r], nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphUpload(se[r], st[r]));
+            CUDA_CHECK(cudaStreamSynchronize(st[r]));
+        }
+
+        for (int rep = 0; rep < 8; ++rep) {
+            std::vector<float> hv[2];
+            std::vector<std::int32_t> hi[2];
+            for (int r = 0; r < 2; ++r) {
+                hv[r] = rand_f32(rng, kCols, 10.0f);
+                hi[r].resize(kCols);
+                for (int c = 0; c < kCols; ++c) { hi[r][c] = static_cast<int>(rng() % kShardRows); }
+            }
+            // Edge cases: exact tie (rank 0 wins because ia < ib) and 0xBFFFFFFF bit pattern (-1.9999999f)
+            hv[0][0] = 3.5f;
+            hv[1][0] = 3.5f;
+            const std::uint32_t tricky = 0xBFFFFFFFu;
+            float f_tricky             = 0.0f;
+            std::memcpy(&f_tricky, &tricky, sizeof(float));
+            hv[0][1] = f_tricky;
+            hv[1][1] = f_tricky - 1.0f;
+            hv[0][2] = -std::numeric_limits<float>::infinity();
+            hv[1][2] = f_tricky;
+
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaMemcpyAsync(dval[r].p, hv[r].data(), kCols * 4,
+                                           cudaMemcpyHostToDevice, st[r]));
+                CUDA_CHECK(cudaMemcpyAsync(did[r].p, hi[r].data(), kCols * 4,
+                                           cudaMemcpyHostToDevice, st[r]));
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaGraphLaunch(se[r], st[r]));
+            }
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaStreamSynchronize(st[r]));
+            }
+            for (int r = 0; r < 2; ++r) {
+                std::vector<std::int32_t> got(kCols);
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaMemcpy(got.data(), dout[r].p, kCols * 4, cudaMemcpyDeviceToHost));
+                for (int c = 0; c < kCols; ++c) {
+                    const float a = hv[0][c], b = hv[1][c];
+                    const int ia = hi[0][c], ib = hi[1][c] + kShardRows;
+                    const int expected = (b > a || (b == a && ib < ia)) ? ib : ia;
+                    if (got[c] != expected) {
+                        throw std::runtime_error(
+                            "tp2_packet_allreduce_argmax mismatch rep=" + std::to_string(rep) +
+                            " r=" + std::to_string(r) + " c=" + std::to_string(c));
+                    }
+                }
+            }
+        }
+        std::printf("  [PASS] tp2_packet_allreduce_argmax (8 split-graph reps, exact tie + 0xBFFFFFFF)\n");
+        for (int r = 0; r < 2; ++r) {
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaGraphExecDestroy(se[r]));
+            CUDA_CHECK(cudaGraphDestroy(sg[r]));
         }
     }
 

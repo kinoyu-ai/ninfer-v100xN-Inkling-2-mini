@@ -19,15 +19,16 @@ Measured on **2 × Tesla V100-SXM2 16 GB** (PCIe P2P, **150 W** power cap, CUDA 
 | Essay 256 tok, C=1 / C=4 `temp=0.7, top_p=0.95` (CUDA Graph) | **139.5** / **270.6 tok/s** | — | — |
 | Essay 256 tok, C=4 Normal / DSpark-2 (agg) | **271.9** / **209.6 tok/s** | 78.3 tok/s | 55.9 tok/s |
 | Essay 256 tok, C=8 Normal / DSpark-2 (agg) | **358.4** / **238.3 tok/s** | — | — |
-| Code refactor 256 tok, C=1 Normal / DSpark-2 / DSpark-3 (engine) | **150.1** / **174.8** / **176.3 tok/s** | — | — |
+| Code refactor 256 tok, C=1 Normal / DSpark-2 / DSpark-3 (engine, 3-rep mean / peak) | **159.0** / **195.3** (peak **201.5**) / **188.6** (peak **198.8**) **tok/s** | — | — |
+| ~2.6K-tok prompt decode, C=1 Normal / DSpark-3 (`in=2,648`, `gen=128`) | **145.1** / **172.7 tok/s** | — | — |
 | ~4.2K-tok needle, C=1 Normal / DSpark-3 | **130.7** / **152.6 tok/s** | — | — |
 | ~15.4K–16.3K-tok long-context decode, C=1 Normal / DSpark-3 | **114.8** / **110.7 tok/s** | — | — |
 | Cold prefill (512 / 4K / 16K / 64K tok), Normal (`chunk=1024`, `2048` at ≥16K) | **1,033.7** / **882.8** / **709.1** / **417.8 tok/s** | — | — |
 | Cold prefill (512 / 4K / 16K / 64K tok), DSpark-3 (`chunk=1024`) | 1,001.5 / 851.0 / 684.2 / 401.2 tok/s | — | — |
 
-Verified with **325/325** FP64/TP2/CUDA-Graph operator unit tests (0 B stack/spills on all hot kernels),
+Verified with **503/503** FP64/TP2/CUDA-Graph operator unit tests (0 B stack/spills on all modified hot kernels),
 **32/32** exact token parity against the PyTorch reference across Normal (Graph/Eager),
-DSpark-2/3/5/7, and Graph-captured Direct-BF16 sampling (`--temperature 0.01`), HF `AutoTokenizer` parity, 4K/16K
+DSpark-2/3/5/7, and Graph-captured Direct-BF16 sampling (`--temperature 0.01`), HF `AutoTokenizer` parity, 2.6K/4K/16K
 SWA-1024/Paged-KV long-context decode, full native 262K max-context planning, and `C=1..8`
 concurrent serving. Multi-token passes accumulate grouped MoE output with `atomicAdd`, so long
 generations are not bit-reproducible run to run (and single-run DSpark `tok/s` varies with draft acceptance).

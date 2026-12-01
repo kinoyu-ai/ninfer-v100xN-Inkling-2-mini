@@ -315,15 +315,15 @@ __global__ void attn_prologue_fused_kernel(
 //      ZERO reduce kernel launches across ALL 48 layers!).
 // ============================================================================
 
-template <int kWarps, bool AllowOneExp>
-__global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
+template <int kWarps, bool AllowOneExp, bool FusedPrologue>
+__global__ __launch_bounds__(kWarps * 32, (kWarps == 8) ? 4 : 8) void attn_qhead_adaptive_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qgrs,
     const float* __restrict__ rel_bias, Inkling2KvTarget kv,
     const std::int32_t* __restrict__ lane_ids, const std::int32_t* __restrict__ q_positions,
     int q_per_lane, int packed_stride, int gate_offset, int sink_offset, int num_q_heads,
     int num_kv_heads, int swa_window, int num_splits, int min_split_k,
     float* __restrict__ split_scratch, std::int32_t* __restrict__ split_done,
-    __nv_bfloat16* __restrict__ out) {
+    __nv_bfloat16* __restrict__ out, Inkling2AttnFusedPrologueArgs fp) {
     constexpr int kSpStride = kHeadDim + 4; // 132 floats = 528B (16-byte aligned)
 
     const int qh       = blockIdx.x;
@@ -337,42 +337,182 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
     const int eff_splits = max(1, min(num_splits, (total_k + min_split_k - 1) / min_split_k));
     if (split_id >= eff_splits) { return; }
 
-    const int b       = tok / q_per_lane;
-    const int lane    = lane_ids[b];
-    const int chunk   = (total_k + eff_splits - 1) / eff_splits;
-    const int k_beg   = kv_start + split_id * chunk;
-    const int k_end   = min(kv_end, k_beg + chunk);
-    const int kv_h    = qh / (num_q_heads / num_kv_heads);
+    const int b     = tok / q_per_lane;
+    const int lane  = lane_ids[b];
+    const int chunk = (total_k + eff_splits - 1) / eff_splits;
+    const int k_beg = kv_start + split_id * chunk;
+    const int k_end = min(kv_end, k_beg + chunk);
+    const int kv_h  = qh / (num_q_heads / num_kv_heads);
 
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
     const int wlane  = tid & 31;
     const int d_base = wlane * 4;
 
-    const __nv_bfloat16* qp =
-        q + (static_cast<std::int64_t>(tok) * num_q_heads + qh) * kHeadDim + d_base;
-    const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(qp));
-    const auto* qb   = reinterpret_cast<const __nv_bfloat162*>(&qraw);
-    const float2 qf0 = __bfloat1622float2(qb[0]);
-    const float2 qf1 = __bfloat1622float2(qb[1]);
-    const float q0   = qf0.x * kAttnScale;
-    const float q1   = qf0.y * kAttnScale;
-    const float q2   = qf1.x * kAttnScale;
-    const float q3   = qf1.y * kAttnScale;
+    __shared__ float s_m[kWarps];
+    __shared__ float s_l[kWarps];
+    __shared__ float s_sc[32];
+    __shared__ float s_inv_l;
+    __shared__ int s_is_last;
+    __shared__ float s_qsq[FusedPrologue ? 4 : 1];
+    alignas(16) __shared__ __nv_bfloat16 s_q_bf16[FusedPrologue ? kHeadDim : 1];
+    __shared__ float s_r[FusedPrologue ? kDRel : 1];
+    __shared__ union {
+        float s_rb[FusedPrologue ? kRelExt : 1];
+        float s_o[kWarps][kHeadDim];
+    } smem_u;
+
+    float q0, q1, q2, q3;
+    int rb_base_dist = 0;
+
+    if constexpr (FusedPrologue) {
+        const int d_lo    = (k_beg < k_end) ? max(0, q_pos - (k_end - 1)) : kRelExt;
+        const int d_hi    = (k_beg < k_end) ? min(kRelExt - 1, q_pos - k_beg) : -1;
+        const bool has_rb = (d_lo <= d_hi);
+        const int d4_lo   = has_rb ? (d_lo >> 2) : 0;
+        const int n_d4    = has_rb ? ((d_hi >> 2) - d4_lo + 1) : 0;
+        rb_base_dist      = d4_lo << 2;
+
+        const float tau =
+            kv.is_local
+                ? 1.0f
+                : (1.0f + fp.log_alpha *
+                              logf(fmaxf(1.0f, static_cast<float>(q_pos + 1) / fp.log_floor)));
+
+        float qval = 0.0f;
+        if (tid < kHeadDim) {
+            const auto* q_scale = static_cast<const __nv_bfloat16*>(fp.q_clip_scale);
+            const __nv_bfloat16* q_src =
+                qgrs + static_cast<std::int64_t>(tok) * packed_stride + qh * kHeadDim;
+            qval = __bfloat162float(q_src[tid]) *
+                   __bfloat162float(__ldg(q_scale + qh * kHeadDim + tid));
+            const float sq = warp_sum(qval * qval);
+            if (wlane == 0) { s_qsq[warp] = sq; }
+        } else if (has_rb && tid < kHeadDim + kDRel) {
+            // Warp 4 lanes 0..15 compute R-clip (+tau) in parallel with Warps 0..3 Q-clip!
+            const int r_offset    = 2 * num_q_heads * kHeadDim;
+            const auto* rel_scale = static_cast<const __nv_bfloat16*>(fp.rel_clip_scale);
+            const __nv_bfloat16* r_src =
+                qgrs + static_cast<std::int64_t>(tok) * packed_stride + r_offset + qh * kDRel;
+            const float rval = __bfloat162float(r_src[wlane]) *
+                               __bfloat162float(__ldg(rel_scale + qh * kDRel + wlane));
+            float rsq = rval * rval;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                rsq += __shfl_xor_sync(0x0000FFFFu, rsq, off);
+            }
+            float ry = rval * fminf(1.0f, fp.rel_clip_threshold / (sqrtf(rsq) + fp.eps));
+            if (!kv.is_local) {
+                ry = __bfloat162float(__float2bfloat16_rn(ry)) * tau;
+            }
+            s_r[wlane] = __bfloat162float(__float2bfloat16_rn(ry));
+        }
+        __syncthreads();
+
+        if (tid < kHeadDim) {
+            const float total_qsq = s_qsq[0] + s_qsq[1] + s_qsq[2] + s_qsq[3];
+            float qy = qval * fminf(1.0f, fp.qk_clip_threshold / (sqrtf(total_qsq) + fp.eps));
+            if (!kv.is_local) {
+                qy = __bfloat162float(__float2bfloat16_rn(qy)) * tau;
+            }
+            s_q_bf16[tid] = __float2bfloat16_rn(qy);
+        }
+        if (has_rb) {
+            const auto* rel_proj = static_cast<const __nv_bfloat16*>(fp.rel_logits_proj);
+            for (int idx4 = tid; idx4 < n_d4; idx4 += kWarps * 32) {
+                const int dist = (d4_lo + idx4) << 2;
+                float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kDRel; ++i) {
+                    const uint2 praw =
+                        __ldg(reinterpret_cast<const uint2*>(rel_proj + i * kRelExt + dist));
+                    const auto* pb  = reinterpret_cast<const __nv_bfloat162*>(&praw);
+                    const float2 f0 = __bfloat1622float2(pb[0]);
+                    const float2 f1 = __bfloat1622float2(pb[1]);
+                    const float rv  = s_r[i];
+                    r0              = fmaf(rv, f0.x, r0);
+                    r1              = fmaf(rv, f0.y, r1);
+                    r2              = fmaf(rv, f1.x, r2);
+                    r3              = fmaf(rv, f1.y, r3);
+                }
+                smem_u.s_rb[idx4 * 4 + 0] = r0;
+                smem_u.s_rb[idx4 * 4 + 1] = r1;
+                smem_u.s_rb[idx4 * 4 + 2] = r2;
+                smem_u.s_rb[idx4 * 4 + 3] = r3;
+            }
+        }
+        __syncthreads();
+
+        const uint2 qraw = *reinterpret_cast<const uint2*>(s_q_bf16 + d_base);
+        const auto* qb   = reinterpret_cast<const __nv_bfloat162*>(&qraw);
+        const float2 qf0 = __bfloat1622float2(qb[0]);
+        const float2 qf1 = __bfloat1622float2(qb[1]);
+        q0               = qf0.x * kAttnScale;
+        q1               = qf0.y * kAttnScale;
+        q2               = qf1.x * kAttnScale;
+        q3               = qf1.y * kAttnScale;
+    } else {
+        const __nv_bfloat16* qp =
+            q + (static_cast<std::int64_t>(tok) * num_q_heads + qh) * kHeadDim + d_base;
+        const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(qp));
+        const auto* qb   = reinterpret_cast<const __nv_bfloat162*>(&qraw);
+        const float2 qf0 = __bfloat1622float2(qb[0]);
+        const float2 qf1 = __bfloat1622float2(qb[1]);
+        q0               = qf0.x * kAttnScale;
+        q1               = qf0.y * kAttnScale;
+        q2               = qf1.x * kAttnScale;
+        q3               = qf1.y * kAttnScale;
+    }
 
     const float* rb_row =
-        rel_bias + (static_cast<std::int64_t>(tok) * num_q_heads + qh) * kRelExt;
+        FusedPrologue
+            ? nullptr
+            : (rel_bias + (static_cast<std::int64_t>(tok) * num_q_heads + qh) * kRelExt);
 
     float m  = -std::numeric_limits<float>::infinity();
     float l  = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
+    auto update_online = [&](float dot, float2 vf0, float2 vf1) {
+        if constexpr (AllowOneExp) {
+            // Warp-uniform 1-exp online softmax (halves MUFU.EX2 & FMULs on Volta SFU!)
+            if (dot > m) {
+                const float alpha =
+                    (m == -std::numeric_limits<float>::infinity()) ? 0.0f : __expf(m - dot);
+                l  = fmaf(l, alpha, 1.0f);
+                a0 = fmaf(a0, alpha, vf0.x);
+                a1 = fmaf(a1, alpha, vf0.y);
+                a2 = fmaf(a2, alpha, vf1.x);
+                a3 = fmaf(a3, alpha, vf1.y);
+                m  = dot;
+            } else {
+                const float p = __expf(dot - m);
+                l += p;
+                a0 = fmaf(p, vf0.x, a0);
+                a1 = fmaf(p, vf0.y, a1);
+                a2 = fmaf(p, vf1.x, a2);
+                a3 = fmaf(p, vf1.y, a3);
+            }
+        } else {
+            const float new_m = fmaxf(m, dot);
+            const float alpha =
+                (m == -std::numeric_limits<float>::infinity()) ? 0.0f : __expf(m - new_m);
+            const float p = __expf(dot - new_m);
+            l             = l * alpha + p;
+            a0            = fmaf(p, vf0.x, a0 * alpha);
+            a1            = fmaf(p, vf0.y, a1 * alpha);
+            a2            = fmaf(p, vf1.x, a2 * alpha);
+            a3            = fmaf(p, vf1.y, a3 * alpha);
+            m             = new_m;
+        }
+    };
+
     int kpos = k_beg + warp;
     if (kv.is_local) {
-        const auto* rk_base = static_cast<const __nv_bfloat16*>(kv.ring_k);
-        const auto* rv_base = static_cast<const __nv_bfloat16*>(kv.ring_v);
+        const auto* rk_base          = static_cast<const __nv_bfloat16*>(kv.ring_k);
+        const auto* rv_base          = static_cast<const __nv_bfloat16*>(kv.ring_v);
         const std::int64_t lane_base = static_cast<std::int64_t>(lane) * kv.ring_cap;
-        int slot = (kpos < kv.ring_cap) ? kpos : (kpos % kv.ring_cap);
+        int slot                     = (kpos < kv.ring_cap) ? kpos : (kpos % kv.ring_cap);
         for (; kpos < k_end; kpos += kWarps) {
             const std::int64_t off =
                 ((lane_base + slot) * num_kv_heads + kv_h) * kHeadDim + d_base;
@@ -385,171 +525,64 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
             const float2 vf0 = __bfloat1622float2(vb[0]);
             const float2 vf1 = __bfloat1622float2(vb[1]);
 
-            float dot = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
-            dot       = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
+            float dot      = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
+            dot            = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
             const int dist = q_pos - kpos;
-            if (dist < kRelExt) { dot += __ldg(rb_row + dist); }
-
-            const float new_m = fmaxf(m, dot);
-            const float alpha = (m == -std::numeric_limits<float>::infinity())
-                                    ? 0.0f
-                                    : __expf(m - new_m);
-            const float p     = __expf(dot - new_m);
-            l                 = l * alpha + p;
-            a0                = fmaf(p, vf0.x, a0 * alpha);
-            a1                = fmaf(p, vf0.y, a1 * alpha);
-            a2                = fmaf(p, vf1.x, a2 * alpha);
-            a3                = fmaf(p, vf1.y, a3 * alpha);
-            m                 = new_m;
+            if (dist < kRelExt) {
+                dot += FusedPrologue ? smem_u.s_rb[dist - rb_base_dist] : __ldg(rb_row + dist);
+            }
+            update_online(dot, vf0, vf1);
 
             slot += kWarps;
             if (slot >= kv.ring_cap) { slot -= kv.ring_cap; }
         }
     } else {
-        const auto* pk_base       = static_cast<const __nv_bfloat16*>(kv.paged_k);
-        const auto* pv_base       = static_cast<const __nv_bfloat16*>(kv.paged_v);
-        const std::int32_t* bt    = kv.block_tables + static_cast<std::int64_t>(lane) * kv.max_logical_pages;
+        const auto* pk_base = static_cast<const __nv_bfloat16*>(kv.paged_k);
+        const auto* pv_base = static_cast<const __nv_bfloat16*>(kv.paged_v);
+        const std::int32_t* bt =
+            kv.block_tables + static_cast<std::int64_t>(lane) * kv.max_logical_pages;
         int cached_lpage          = -1;
         std::int64_t page_kv_base = 0;
-        if constexpr (AllowOneExp) {
-            if (k_end - k_beg >= 160) {
-                for (; kpos < k_end; kpos += kWarps) {
-                    const int lpage = kpos >> 6;
-                    if (lpage != cached_lpage) {
-                        cached_lpage = lpage;
-                        const int pp = __ldg(bt + lpage);
-                        page_kv_base =
-                            (static_cast<std::int64_t>(pp) * num_kv_heads + kv_h) * kPageSize;
-                    }
-                    const std::int64_t off = (page_kv_base + (kpos & 63)) * kHeadDim + d_base;
-                    const uint2 kraw       = __ldg(reinterpret_cast<const uint2*>(pk_base + off));
-                    const uint2 vraw       = __ldg(reinterpret_cast<const uint2*>(pv_base + off));
-                    const auto* kb         = reinterpret_cast<const __nv_bfloat162*>(&kraw);
-                    const auto* vb         = reinterpret_cast<const __nv_bfloat162*>(&vraw);
-                    const float2 kf0       = __bfloat1622float2(kb[0]);
-                    const float2 kf1       = __bfloat1622float2(kb[1]);
-                    const float2 vf0       = __bfloat1622float2(vb[0]);
-                    const float2 vf1       = __bfloat1622float2(vb[1]);
-
-                    float dot      = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
-                    dot            = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
-                    const int dist = q_pos - kpos;
-                    if (dist < kRelExt) { dot += __ldg(rb_row + dist); }
-
-                    // Warp-uniform 1-exp online softmax (halves MUFU.EX2 & FMULs on SFU-bound T>=2 long ctx!)
-                    if (dot > m) {
-                        const float alpha = (m == -std::numeric_limits<float>::infinity())
-                                                ? 0.0f
-                                                : __expf(m - dot);
-                        l  = fmaf(l, alpha, 1.0f);
-                        a0 = fmaf(a0, alpha, vf0.x);
-                        a1 = fmaf(a1, alpha, vf0.y);
-                        a2 = fmaf(a2, alpha, vf1.x);
-                        a3 = fmaf(a3, alpha, vf1.y);
-                        m  = dot;
-                    } else {
-                        const float p = __expf(dot - m);
-                        l += p;
-                        a0 = fmaf(p, vf0.x, a0);
-                        a1 = fmaf(p, vf0.y, a1);
-                        a2 = fmaf(p, vf1.x, a2);
-                        a3 = fmaf(p, vf1.y, a3);
-                    }
-                }
-            } else {
-                for (; kpos < k_end; kpos += kWarps) {
-                    const int lpage = kpos >> 6;
-                    if (lpage != cached_lpage) {
-                        cached_lpage = lpage;
-                        const int pp = __ldg(bt + lpage);
-                        page_kv_base =
-                            (static_cast<std::int64_t>(pp) * num_kv_heads + kv_h) * kPageSize;
-                    }
-                    const std::int64_t off = (page_kv_base + (kpos & 63)) * kHeadDim + d_base;
-                    const uint2 kraw       = __ldg(reinterpret_cast<const uint2*>(pk_base + off));
-                    const uint2 vraw       = __ldg(reinterpret_cast<const uint2*>(pv_base + off));
-                    const auto* kb         = reinterpret_cast<const __nv_bfloat162*>(&kraw);
-                    const auto* vb         = reinterpret_cast<const __nv_bfloat162*>(&vraw);
-                    const float2 kf0       = __bfloat1622float2(kb[0]);
-                    const float2 kf1       = __bfloat1622float2(kb[1]);
-                    const float2 vf0       = __bfloat1622float2(vb[0]);
-                    const float2 vf1       = __bfloat1622float2(vb[1]);
-
-                    float dot      = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
-                    dot            = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
-                    const int dist = q_pos - kpos;
-                    if (dist < kRelExt) { dot += __ldg(rb_row + dist); }
-
-                    const float new_m = fmaxf(m, dot);
-                    const float alpha = (m == -std::numeric_limits<float>::infinity())
-                                            ? 0.0f
-                                            : __expf(m - new_m);
-                    const float p     = __expf(dot - new_m);
-                    l                 = l * alpha + p;
-                    a0                = fmaf(p, vf0.x, a0 * alpha);
-                    a1                = fmaf(p, vf0.y, a1 * alpha);
-                    a2                = fmaf(p, vf1.x, a2 * alpha);
-                    a3                = fmaf(p, vf1.y, a3 * alpha);
-                    m                 = new_m;
-                }
+        for (; kpos < k_end; kpos += kWarps) {
+            const int lpage = kpos >> 6;
+            if (lpage != cached_lpage) {
+                cached_lpage = lpage;
+                const int pp = __ldg(bt + lpage);
+                page_kv_base = (static_cast<std::int64_t>(pp) * num_kv_heads + kv_h) * kPageSize;
             }
-        } else {
-            for (; kpos < k_end; kpos += kWarps) {
-                const int lpage = kpos >> 6;
-                if (lpage != cached_lpage) {
-                    cached_lpage = lpage;
-                    const int pp = __ldg(bt + lpage);
-                    page_kv_base =
-                        (static_cast<std::int64_t>(pp) * num_kv_heads + kv_h) * kPageSize;
-                }
-                const std::int64_t off = (page_kv_base + (kpos & 63)) * kHeadDim + d_base;
-                const uint2 kraw       = __ldg(reinterpret_cast<const uint2*>(pk_base + off));
-                const uint2 vraw       = __ldg(reinterpret_cast<const uint2*>(pv_base + off));
-                const auto* kb         = reinterpret_cast<const __nv_bfloat162*>(&kraw);
-                const auto* vb         = reinterpret_cast<const __nv_bfloat162*>(&vraw);
-                const float2 kf0       = __bfloat1622float2(kb[0]);
-                const float2 kf1       = __bfloat1622float2(kb[1]);
-                const float2 vf0       = __bfloat1622float2(vb[0]);
-                const float2 vf1       = __bfloat1622float2(vb[1]);
+            const std::int64_t off = (page_kv_base + (kpos & 63)) * kHeadDim + d_base;
+            const uint2 kraw       = __ldg(reinterpret_cast<const uint2*>(pk_base + off));
+            const uint2 vraw       = __ldg(reinterpret_cast<const uint2*>(pv_base + off));
+            const auto* kb         = reinterpret_cast<const __nv_bfloat162*>(&kraw);
+            const auto* vb         = reinterpret_cast<const __nv_bfloat162*>(&vraw);
+            const float2 kf0       = __bfloat1622float2(kb[0]);
+            const float2 kf1       = __bfloat1622float2(kb[1]);
+            const float2 vf0       = __bfloat1622float2(vb[0]);
+            const float2 vf1       = __bfloat1622float2(vb[1]);
 
-                float dot      = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
-                dot            = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
-                const int dist = q_pos - kpos;
-                if (dist < kRelExt) { dot += __ldg(rb_row + dist); }
-
-                const float new_m = fmaxf(m, dot);
-                const float alpha = (m == -std::numeric_limits<float>::infinity())
-                                        ? 0.0f
-                                        : __expf(m - new_m);
-                const float p     = __expf(dot - new_m);
-                l                 = l * alpha + p;
-                a0                = fmaf(p, vf0.x, a0 * alpha);
-                a1                = fmaf(p, vf0.y, a1 * alpha);
-                a2                = fmaf(p, vf1.x, a2 * alpha);
-                a3                = fmaf(p, vf1.y, a3 * alpha);
-                m                 = new_m;
+            float dot      = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
+            dot            = __shfl_sync(0xFFFFFFFFu, warp_sum(dot), 0);
+            const int dist = q_pos - kpos;
+            if (dist < kRelExt) {
+                dot += FusedPrologue ? smem_u.s_rb[dist - rb_base_dist] : __ldg(rb_row + dist);
             }
+            update_online(dot, vf0, vf1);
         }
     }
 
-    __shared__ float s_m[kWarps];
-    __shared__ float s_l[kWarps];
-    __shared__ float s_o[kWarps][kHeadDim];
-    __shared__ float s_sc[32];
-    __shared__ float s_inv_l;
-    __shared__ int s_is_last;
-
+    if constexpr (FusedPrologue) { __syncthreads(); } // finish all smem_u.s_rb reads before s_o writes!
     if (wlane == 0) {
         s_m[warp] = m;
         s_l[warp] = l;
     }
-    s_o[warp][d_base + 0] = a0;
-    s_o[warp][d_base + 1] = a1;
-    s_o[warp][d_base + 2] = a2;
-    s_o[warp][d_base + 3] = a3;
+    smem_u.s_o[warp][d_base + 0] = a0;
+    smem_u.s_o[warp][d_base + 1] = a1;
+    smem_u.s_o[warp][d_base + 2] = a2;
+    smem_u.s_o[warp][d_base + 3] = a3;
     __syncthreads();
 
     if (eff_splits == 1) {
+        if (tid >= kHeadDim) { return; }
         // Fast short-context single-pass finish (ZERO split_scratch, ZERO atomics!)
         const float sink = __bfloat162float(
             __ldg(qgrs + static_cast<std::int64_t>(tok) * packed_stride + sink_offset + qh));
@@ -564,7 +597,7 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
             if (wm > -std::numeric_limits<float>::infinity()) {
                 const float sc = __expf(wm - gm);
                 gl += s_l[w] * sc;
-                go += s_o[w][tid] * sc;
+                go += smem_u.s_o[w][tid] * sc;
             }
         }
         const float gate_raw = __bfloat162float(__ldg(
@@ -577,7 +610,7 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
     }
 
     // Multi-split path: write partial (go, gm, gl) to L2-hot split_scratch, Last CTA finishes!
-    {
+    if (tid < kHeadDim) {
         float gm = -std::numeric_limits<float>::infinity();
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) { gm = fmaxf(gm, s_m[w]); }
@@ -590,7 +623,7 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
                 if (wm > -std::numeric_limits<float>::infinity()) {
                     const float sc = __expf(wm - gm);
                     gl += s_l[w] * sc;
-                    go += s_o[w][tid] * sc;
+                    go += smem_u.s_o[w][tid] * sc;
                 }
             }
         }
@@ -607,7 +640,9 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
     __threadfence();
     __syncthreads();
     const int done_idx = tok * num_q_heads + qh;
-    if (tid == 0) { s_is_last = (atomicAdd(split_done + done_idx, 1) == eff_splits - 1) ? 1 : 0; }
+    if (tid == 0) {
+        s_is_last = (atomicAdd(split_done + done_idx, 1) == eff_splits - 1) ? 1 : 0;
+    }
     __syncthreads();
     if (!s_is_last) { return; }
     if (tid == 0) { split_done[done_idx] = 0; }
@@ -639,6 +674,7 @@ __global__ __launch_bounds__(kWarps * 32, 8) void attn_qhead_adaptive_kernel(
     }
     __syncthreads();
 
+    if (tid >= kHeadDim) { return; }
     float go = 0.0f;
     for (int s = 0; s < eff_splits; ++s) {
         const float sc = s_sc[s];
@@ -1152,7 +1188,8 @@ void inkling2_attn_decode_verify(const Tensor& q, const Tensor& q_gate_r_sink,
                                  std::int32_t num_q_heads, std::int32_t num_kv_heads,
                                  std::int32_t swa_window, float* split_scratch,
                                  std::int32_t max_splits, Tensor& out, cudaStream_t stream,
-                                 std::int32_t* split_done) {
+                                 std::int32_t* split_done,
+                                 const Inkling2AttnFusedPrologueArgs* fused_pro) {
     const int total_tokens  = batch_size * q_per_lane;
     const int gqa_group     = num_q_heads / num_kv_heads;
     const int packed_stride = q_gate_r_sink.ne[0];
@@ -1168,6 +1205,26 @@ void inkling2_attn_decode_verify(const Tensor& q, const Tensor& q_gate_r_sink,
         const int cap_splits = std::min(max_splits, 32);
         int num_splits       = 1;
         int min_split_k      = 64;
+        if (fused_pro != nullptr) {
+            if (base_q_ctas <= 16) {
+                num_splits  = std::min(cap_splits, 16);
+                min_split_k = 32;
+            } else if (base_q_ctas <= 48) {
+                num_splits  = kv.is_local ? std::min(cap_splits, 4) : std::min(cap_splits, 8);
+                min_split_k = 64;
+            } else {
+                num_splits  = kv.is_local ? std::min(cap_splits, 2) : std::min(cap_splits, 4);
+                min_split_k = 128;
+            }
+            attn_qhead_adaptive_kernel<8, true, true>
+                <<<dim3(num_q_heads, total_tokens, num_splits), 256, 0, stream>>>(
+                    nullptr, static_cast<const __nv_bfloat16*>(q_gate_r_sink.data), nullptr, kv,
+                    lane_ids, q_positions, q_per_lane, packed_stride, gate_offset, sink_offset,
+                    num_q_heads, num_kv_heads, swa_window, num_splits, min_split_k, split_scratch,
+                    split_done, static_cast<__nv_bfloat16*>(out.data), *fused_pro);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (base_q_ctas <= 16) {
             num_splits  = std::min(cap_splits, 16);
             min_split_k = 20;
@@ -1178,24 +1235,25 @@ void inkling2_attn_decode_verify(const Tensor& q, const Tensor& q_gate_r_sink,
             num_splits  = kv.is_local ? std::min(cap_splits, 2) : std::min(cap_splits, 4);
             min_split_k = 128;
         }
+        Inkling2AttnFusedPrologueArgs empty_fp{};
         if (!kv.is_local && total_tokens >= 2) {
-            attn_qhead_adaptive_kernel<4, true>
+            attn_qhead_adaptive_kernel<4, true, false>
                 <<<dim3(num_q_heads, total_tokens, num_splits), 128, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(q_gate_r_sink.data),
                     static_cast<const float*>(rel_bias_f32.data), kv, lane_ids, q_positions,
                     q_per_lane, packed_stride, gate_offset, sink_offset, num_q_heads, num_kv_heads,
                     swa_window, num_splits, min_split_k, split_scratch, split_done,
-                    static_cast<__nv_bfloat16*>(out.data));
+                    static_cast<__nv_bfloat16*>(out.data), empty_fp);
         } else {
-            attn_qhead_adaptive_kernel<4, false>
+            attn_qhead_adaptive_kernel<4, false, false>
                 <<<dim3(num_q_heads, total_tokens, num_splits), 128, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(q_gate_r_sink.data),
                     static_cast<const float*>(rel_bias_f32.data), kv, lane_ids, q_positions,
                     q_per_lane, packed_stride, gate_offset, sink_offset, num_q_heads, num_kv_heads,
                     swa_window, num_splits, min_split_k, split_scratch, split_done,
-                    static_cast<__nv_bfloat16*>(out.data));
+                    static_cast<__nv_bfloat16*>(out.data), empty_fp);
         }
         CUDA_CHECK(cudaGetLastError());
         return;

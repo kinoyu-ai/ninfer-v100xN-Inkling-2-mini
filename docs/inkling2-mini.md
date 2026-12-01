@@ -89,7 +89,13 @@ Workload: 4 essay prompts (`C=1, 4`, `bench_ninfer.py`), `max_tokens=256`, `temp
 
 - Compared with `llama.cpp UD-Q4_K_XL` Normal: **4.65×** faster at C=1 Normal (`142.8` vs `30.7`) and **3.47×** faster at C=4 (`271.9` vs `78.3`), while keeping lossless native weights instead of requantized 4-bit GGUF.
 - Compared with `llama.cpp UD-Q8_K_XL` Normal: **4.87×** faster at C=1 and **4.86×** faster at C=4.
-- **Wave 7 zero-barrier TP2 projection + Packet AllReduce + ShortConv fusion (`e476faac` → current)**:
+- **Wave 8 end-to-end 200 tok/s decode & DSpark pipeline optimization (`1d07a25a` → current)**:
+  - **Zero `attn_prologue` launches (`T=1..8` Decode/Verify)**: fuses K/V SConv + KV cache writes directly into 3-way and 5-way QKV projections (`bf16_multi_gemv_kv_1rpw_pf2`, 32tpr `bf16_multi_small_t_kv_32tpr_pf2` for `T=2..4`, 16tpr for `T=5..8`) and embeds Q/R-clip + relative-bias computation inside `attn_qhead_adaptive_kernel` (`FusedPrologue=true`), eliminating all 48 `attn_prologue` launches per step.
+  - **Small-T (`T=2..4`) fused TP2 P2P AllReduce + ShortConv & MoE**: extends zero-barrier per-pack TP2 AR+SConv / residual epilogues into `T=2..4` `o_proj` (direct-L1 `bf16_oproj_tp2_ar_sconv_small_t`), MTP linear residual (`bf16_linear_tp2_ar_residual_small_t`), NVFP4 `w2` (`18×32 128t 2tpr` `moe_nvfp4_grouped_w2_tp2_ar_sconv`), and MXFP8 `w2`; adds `T=1` L1-persistent NVFP4 `w13` (`moe_nvfp4_t1_w13_l1_persist_kernel`), 1-chunk SMEM (50% carveout) + `SkipSmemM1` grouped `w13`, 1-pass 4-barrier `attn_res_mix_and_prep_h2304`, `64×288` `loop_control_fused_single_t`, and zero-redundancy `attn_res_mlp_norm_prep_small_t` paired with a 128-CTA 0-spin 2-warp/tok Bitonic Top-8 router (`15.48 → 12.28 µs/call`).
+  - **Split 2-GPU CUDA Graphs & zero-sync async DSpark pipelining**: independent per-rank `SingleDeviceGraph` capture with direct-P2P `tp2_packet_allreduce_argmax_kernel`, coalesced `DecodeMetaPacket`/`ResolveDraftMetaPacket`, B=1 fused `resolve_draft_graphs_`, and zero-sync async pipelined `resolve_draft → verify` (Markov writes directly into the next round's `dec_meta->token_ids`, cutting `STEP_BOUNDARY_GAP_US` from `451.9 → 8–57 µs`).
+  - **150 W power-cap hardware gates**: verified on physical V100-SXM2-16GB×2 @ 150 W that Volta `nanosleep.u32` has `~1.1 µs` minimum tick granularity (`+110 µs/tok` regression in P2P spin loops) and 64-CTA grid-barrier router fusion underperforms the 128-CTA 0-spin router due to 150 W clock throttling; both were rejected.
+  - **Results (150 W, Code refactor 98→256 tok, 3-rep mean / peak)**: Normal C=1 rises **`150.1 → 159.0 tok/s`** (peak `159.5`, **`6.29 ms/tok`**); DSpark-2 C=1 rises **`174.8 → 195.3 tok/s`** (peak **`201.5 tok/s`**, **`11.50 ms/rnd`**); DSpark-3 C=1 per-round latency drops **`14.46 / 15.19 → 13.01 ms/rnd`** (best `12.97 ms/rnd`, peak **`198.8 tok/s`** @ `2.58 tok/rnd`).
+- **Wave 7 zero-barrier TP2 projection + Packet AllReduce + ShortConv fusion (`e476faac` → `1d07a25a`)**:
   - An A/B/C hardware gate on 44 L2-cold NVFP4 layers established that fusing `w13 → w2` via `cudaLaunchCooperativeKernel` + `cooperative_groups::this_grid().sync()` (`62` regs, `0 B` stack/spills, `maxCoopGrid=640`, bit-exact) loses **`+37.2 µs`** (`-2.45%`) vs two-launch CUDA Graph baseline (`1,518.8 µs`), and single-launch 44-layer persistence loses **`+201.1 µs`** (`-13.24%`), because 288-CTA software grid barriers on `sm_70` (`~3.0 µs` each) cost more than hardware CUDA Graph launch boundaries (`~1.5 µs`) without removing global `inter_buf` traffic. That cooperative path was rejected by the gate.
   - Instead, fusing **zero-barrier row-local epilogues** directly into all 96 `T=1` row-parallel projections (`48× o_proj` + `44× NVFP4 w2` + `4× MXFP8 w2`, 288 CTAs = 1 CTA per `Bf16x8Pack`, dedicated 10.4 KiB per-pack two-epoch mailboxes, occupancy-gated on `maxRes >= 288` per rank) eliminates **96 kernel launches/step** (`489 → 393`, `-19.6%`) and 96 HBM round-trips while overlapping PCIe P2P flight with weight streaming and SConv/state prefetching (`0` extra registers, `0 B` stack/spills). Server Normal C=1 e2e rises **`135.8 → 142.8 tok/s` (`+5.2%`)**, CLI Code Normal C=1 reaches **`150.1 tok/s` (`6.66 ms/tok`, `+7.4%`)**, 4.2K context reaches **`130.7 tok/s`**, and 15.4K context reaches **`114.8 tok/s`**.
 - **Wave 6 latency-kernel fusion (`f2ac23ba` → `e476faac`)**: collapsing Pre-Attn Core QKV (Group B: 4→1 launch), Pre-MoE Non-Core AttnRes+Router (Group C: 2→1 launch), and Pre-MoE Core AttnRes+LoopCtrl+Router (Group D: 5→1 launch) plus Split-Q AttnRes and 4-warp Bitonic Top-8 routing cuts C=1 launches from **`681 → 489` / step (`-28.2%`)** and eager CUPTI step wall time from **`8,054.7 → 7,256.2 µs` (`-9.9%`)** (target AttnRes + LoopCtrl + Router kernel time `1,887.8 → 1,224.8 µs/step`, `-35.1%`; inter-kernel gaps `703.9 → 465.0 µs/step`, `-33.9%`). End-to-end Normal C=1 improved **`+11.3%`** (`122.0 → 135.8 tok/s` greedy, `121.1 → 134.6 tok/s` at `temp=0.7`).
@@ -98,12 +104,13 @@ Workload: 4 essay prompts (`C=1, 4`, `bench_ninfer.py`), `max_tokens=256`, `temp
 
 | Workload | Normal | DSpark-2 | DSpark-3 | DSpark-7 |
 |---|---:|---:|---:|---:|
-| Python dataclass refactor (256 tok, engine decode) | **150.1 tok/s** (`6.66 ms/tok`, *was 139.8 / orig 106.1, +41.5%*) | **174.83 tok/s** (`2.26` tok/rnd, 62.8%, `12.93 ms/rnd`) | **176.29 tok/s** (`2.55` tok/rnd, 51.7%, `14.46 ms/rnd`) | **132.59 tok/s** (`2.89` tok/rnd, 27.0%, `21.80 ms/rnd`) |
-| ~4.2K-tok needle retrieval (`--max-context 8192`, 128 new) | **130.73 tok/s** (`7.65 ms/tok` @ 4,272 tok, *was 124.83 / orig 83.00, +57.5%*) | — | **152.57 tok/s** (`2.68` tok/rnd, `17.57 ms/rnd`) | — |
-| ~15K–16K-tok long-context decode (`--max-context 20480`, 128 new) | **114.81 tok/s** (`8.71 ms/tok` @ 15,409 tok, *was 107.23 @ 16,304*) | — | **110.69 tok/s** (`2.25` tok/rnd, `20.33 ms/rnd`) | — |
+| Python dataclass refactor (256 tok, engine decode, 3-rep mean) | **159.0 tok/s** (peak `159.5`, `6.29 ms/tok`, *was 150.1 / orig 106.1, +49.8%*) | **195.3 tok/s** (peak **201.5**, `2.25` tok/rnd, `11.50 ms/rnd`, *was 174.83 / `12.93 ms/rnd`*) | **188.6 tok/s** (peak **198.8**, `2.45` tok/rnd, `13.01 ms/rnd`, *was `14.46–15.19 ms/rnd`*) | **132.59 tok/s** (`2.89` tok/rnd, 27.0%, `21.80 ms/rnd`, *Wave 7*) |
+| ~2.6K-tok prompt decode (`--max-context 8192`, `in=2,648`, 128 new) | **145.08 tok/s** (`6.89 ms/tok`, pf `913.1 tok/s`) | — | **172.68 tok/s** (`2.54` tok/rnd, `14.71 ms/rnd`, pf `910.4 tok/s`) | — |
+| ~4.2K-tok needle retrieval (`--max-context 8192`, 128 new, *Wave 7*) | **130.73 tok/s** (`7.65 ms/tok` @ 4,272 tok, *was 124.83 / orig 83.00, +57.5%*) | — | **152.57 tok/s** (`2.68` tok/rnd, `17.57 ms/rnd`) | — |
+| ~15K–16K-tok long-context decode (`--max-context 20480`, 128 new, *Wave 7*) | **114.81 tok/s** (`8.71 ms/tok` @ 15,409 tok, *was 107.23 @ 16,304*) | — | **110.69 tok/s** (`2.25` tok/rnd, `20.33 ms/rnd`) | — |
 
-- Single-run DSpark `tok/s` on 4K/16K and DSpark-7 reflects run-to-run draft acceptance variance from multi-token `atomicAdd` MoE accumulation (`3.10 → 2.68` at 4K, `2.65 → 2.25` at 16K, `3.12 → 2.89` on Code DSpark-7); per-round kernel latencies remain nearly flat (`17.05 → 17.57`, `20.11 → 20.33`, `21.47 → 21.80 ms/rnd`), while Normal C=1 improves **`+8.0%` to `+9.3%`** across short, 4K, and 16K contexts (`7.15 / 8.01 / 9.33 ms/tok`).
-- Per-round decode latency reaches **`7.15 ms/tok`** (Normal C=1, `139.8 tok/s` greedy / `140.0 tok/s` at `temp=0.7`), **`12.93 ms/rnd`** (DSpark-2), and **`14.46 ms/rnd`** (DSpark-3); structured code reaches **`174.8–176.3 tok/s`** while preserving lossless weights and exact 32/32 PyTorch greedy parity.
+- Single-run DSpark `tok/s` varies with run-to-run draft acceptance from multi-token `atomicAdd` MoE accumulation (e.g., Wave 8 DSpark-3 3-rep acceptance spanned `2.37–2.58 tok/rnd` with steady `12.97–13.07 ms/rnd` per-round latency; at the pre-Wave-8 `2.62 tok/rnd` acceptance length, `13.01 ms/rnd` corresponds to `201.4 tok/s`).
+- Per-round decode latency at **150 W** reaches **`6.29 ms/tok`** (Normal C=1, `159.0 tok/s`), **`11.50 ms/rnd`** (DSpark-2, peak **`201.5 tok/s`**), and **`13.01 ms/rnd`** (DSpark-3, peak **`198.8 tok/s`**) while preserving lossless weights and exact 32/32 PyTorch greedy parity.
 - Cold prefill non-regression spot-check (`512` and `~4,096` tok, C=1): TTFT `0.525 s / 4.679 s` (Normal) and `0.531 s / 4.673 s` (DSpark-3), matching or slightly improving on the full sweep below.
 
 ### Cold prefill throughput & TTFT (512–65,536 tokens, C=1)
@@ -135,47 +142,54 @@ server `TTFT` across 3 repeats (`512–16,385` tokens) or 2 repeats (`32,768–6
 ## Key Volta `sm_70` optimizations
 
 - **Fused BF16 projections & direct BF16 unembed (`src/ops/inkling2/bf16_linear.cu`, `program.cpp`)**:
-  coalesced 2-deep prefetched SIMT kernels (`1rpw_pf2`, `16tpr_pf2`, `t9_16_16tpr_pf2`), 3-way
-  (`Q/gate/R/sink + K + V`) and global-layer 5-way (`+ k_sconv_proj + v_sconv_proj`) projection
-  fusion, fused monotonic softcap unembed argmax (`unembed_small_t_argmax_pf2`, reaching `883 GB/s`
-  at `T=1`), direct BF16 fused softcap+mask unembed epilogue (`unembed_bf16_{1rpw,small_t_16tpr}_pf2`,
-  eliminating FP32 logit HBM round-trips, 1-CTA softcap scan, and `cast_fp32_to_bf16`) captured inside
-  cross-device `decode_logits_graphs_` for non-greedy sampling, multi-CTA `softcap_mask_f32_kernel`,
-  and 4-row/warp strided Markov logits argmax.
+  coalesced 2-deep prefetched SIMT kernels (`1rpw_pf2`, 32tpr `small_t_32tpr_pf2` for `T=2..4`,
+  `16tpr_pf2`, `t9_16_16tpr_pf2`), 3-way (`Q/gate/R/sink + K + V`) and global-layer 5-way
+  (`+ k_sconv_proj + v_sconv_proj`) projection fusion with inline K/V SConv + KV-cache writes
+  (`bf16_multi_gemv_kv_1rpw_pf2`, `bf16_multi_small_t_kv_{32,16}tpr_pf2`), fused monotonic softcap
+  unembed argmax (`unembed_small_t_argmax_pf2`, reaching `884 GB/s` at `T=1`), direct BF16 fused
+  softcap+mask unembed epilogue (`unembed_bf16_{1rpw,small_t_16tpr}_pf2`, eliminating FP32 logit
+  HBM round-trips, 1-CTA softcap scan, and `cast_fp32_to_bf16`) captured inside cross-device
+  `decode_logits_graphs_` for non-greedy sampling, multi-CTA `softcap_mask_f32_kernel`, and
+  4-row/warp strided Markov logits argmax.
 - **Zero-spill coalesced sparse MoE (`src/ops/inkling2/sparse_moe.cu`)**: single-wave 64-CTA×288t
-  Last-CTA fused routers (`moe_router_t1_bitonic_288t_kernel` with parallel sigmoid+bias and
-  4-warp branchless Bitonic Top-8 at `T=1`, `288t` zero-loop parallel-warp router for `T=2..8`),
-  zero-barrier Pre-MoE Non-Core mega-fusion (`attn_res_moe_router_t1_kernel`, collapsing AttnRes +
-  `mlp_norm` + `x_staged` + Router + Bitonic Top-8 into 1 launch at `T=1`), 2-barrier 64-CTA
-  Pre-MoE Core mega-fusion (`attn_res_loop_ctrl_moe_router_t1_kernel`, collapsing 5 launches into
-  1 at `T=1` using single-word Volta GPU-scope release-acquire grid barriers), 2-deep prefetched
-  `PreStaged` `T=1` NVFP4/MXFP8 kernels, SMEM-staged `TileM=4` grouped `w13` (`18 KB` SMEM,
-  specialized `mc=1/2/3..4`, 2-deep prefetch), and 128-row/CTA grouped `w2` (`0 B` stack/spills
-  verified via `ptxas -v` on every hot kernel).
-- **Fused TP2 packet-push AllReduce + ShortConv (`src/ops/inkling2/sconv.cu`, `tp2_packet_epilogue.cuh`, `bf16_linear.cu`, `sparse_moe.cu`)**: at `T=1` on qualified `sm_70` TP2 (`maxRes >= 288` CTAs per rank), embeds a zero-barrier per-pack (288-CTA, dedicated 10.4 KiB mailbox) two-epoch packet AllReduce + static SConv + residual/block-copy epilogue directly inside `o_proj`, NVFP4 `w2`, and MXFP8 `w2` (eliminating 96 launches/step and overlapping P2P transfer with weight streaming and SConv/state prefetching); for `T=2..8` Decode and `V=2..8` Verify retains fused packet AllReduce + optional FP32→BF16 cast + SConv + residual/block update (compile-time `FixV` for `V=3,4,6,8`), plus fused TP2 packet AllReduce + residual add for DSpark MTP layers.
+  Last-CTA fused routers at `T=1` (`moe_router_t1_bitonic_288t_kernel`) and 128-CTA 0-spin
+  1-pass 2-warp/tok Bitonic Top-8 router (`moe_router_fused_kernel` + zero-redundancy
+  `attn_res_mlp_norm_prep_small_t_kernel` for `T=2..8`), zero-barrier Pre-MoE Non-Core mega-fusion
+  (`attn_res_moe_router_t1_kernel` at `T=1`), 2-barrier 64-CTA Pre-MoE Core mega-fusion
+  (`attn_res_loop_ctrl_moe_router_t1_kernel` at `T=1`), L1-persistent `T=1` NVFP4 `w13`
+  (`moe_nvfp4_t1_w13_l1_persist_kernel`), 1-chunk SMEM (50% carveout) + `SkipSmemM1` grouped `w13`
+  (`moe_{nvfp4,mxfp8}_grouped_w13_coalesced_kernel`), and `18×32 128t 2tpr` grouped `w2` (`0 B`
+  stack/spills verified via `ptxas -v` on every hot kernel).
+- **Fused TP2 packet-push AllReduce + ShortConv & split 2-GPU graphs (`src/ops/inkling2/sconv.cu`, `tp2_packet_epilogue.cuh`, `bf16_linear.cu`, `sparse_moe.cu`, `program.cpp`)**:
+  at `T=1..4` on qualified `sm_70` TP2 (`maxRes >= 288` CTAs per rank), embeds a zero-barrier
+  per-pack two-epoch packet AllReduce + static SConv + residual/block-copy epilogue directly inside
+  `o_proj` (`T=1` and direct-L1 `T=2..4`), MTP linear residual (`T=2..4`), NVFP4 `w2`, and MXFP8
+  `w2`; pairs independent per-rank `SingleDeviceGraph` capture with direct-P2P
+  `tp2_packet_allreduce_argmax_kernel`, coalesced `DecodeMetaPacket`/`ResolveDraftMetaPacket`, and
+  zero-sync async pipelined `resolve_draft → verify`. For `T=5..8` Decode and `V=5..8` Verify
+  retains fused packet AllReduce + optional FP32→BF16 cast + SConv + residual/block update.
 - **Attention, loop-control, and DSpark fusion (`attention.cu`, `attn_res_control.cu`, `dspark.cu`)**:
   single-launch adaptive Last-CTA Q-head Split-KV for both main attention and DSpark block attention
-  (zero reduce launches, zero scratch at short context, cached global page lookups, and a
-  warp-uniform single-exp online softmax for `T>=2` global attention once a split holds at least
-  160 keys), K/V SConv fused directly into `attn_prologue`, 1-pass Split-Q AttnRes
-  (`inkling2_attn_res_mix_h2304_splitq3_kernel`), 3-barrier 72-CTA Pre-Attn Core QKV mega-fusion
-  (`attn_res_pair_loop_ctrl_qkv_72cta_kernel`, collapsing 4 launches into 1 at `T=1` while
-  retaining full 192/216-CTA parallelism at `T>=2`), single-launch 72-CTA fused single loop
-  control (`loop_control_fused_single_t_kernel` for `T=1..6`), `swap_pass_banks`, batched 3-layer
-  MTP context mix/KV-write, fused MTP final-norm/extract/zero, and zero-HBM-intermediate ping-pong
-  `mtp_markov_rnn_step`.
+  with inline Q/R-clip + relative-bias prologue (`FusedPrologue=true`, eliminating all 48
+  `attn_prologue` launches at `T<=8`, plus cached global page lookups and warp-uniform single-exp
+  online softmax for `T>=2` global splits with ≥160 keys), 1-pass Split-Q AttnRes
+  (`inkling2_attn_res_mix_h2304_splitq3_kernel`), 1-pass 4-barrier `attn_res_mix_and_prep_h2304`,
+  3-barrier 72-CTA Pre-Attn Core QKV mega-fusion (`attn_res_pair_loop_ctrl_qkv_72cta_kernel` at
+  `T=1`), single-launch `64×288` fused single loop control (`loop_control_fused_single_t_kernel`
+  for `T=1..6`), `swap_pass_banks`, batched 3-layer MTP context mix/KV-write, fused MTP
+  final-norm/extract/zero, and zero-HBM-intermediate ping-pong `mtp_markov_rnn_step`.
 
 ## Verification and limitations
 
-- **Operator tests**: `./build-sm70/tests/ninfer_inkling2_ops_test` — **325/325 PASS** against
+- **Operator tests**: `./build-sm70/tests/ninfer_inkling2_ops_test` — **503/503 PASS** against
   independent FP64 oracles, bit-exact direct-BF16 unembed & `T=1` PreStaged MoE checks, TP1/TP2
-  shard-equivalence, two-epoch packet loopback, 2-GPU Peer-Capture CUDA Graph bit-exact checks for
-  fused `o_proj` / NVFP4 `w2` / MXFP8 `w2` TP2 AR+SConv epilogues, long-context adaptive Split-KV (`1,100–1,200`
-  tokens across SWA ring wrap & permuted global pages, plus `4,096` / `4,100`-token global cases),
-  Bitonic Top-8 tie-break checks, fused Group B/C/D & Split-Q AttnRes parity checks, and
-  16-iteration CUDA Graph replay checks (including alternating 72-CTA Group B and 64-CTA Group D
-  on the shared `ctrl_done` sense-reversing barrier word), with **0 B stack / 0 spills** across
-  all hot Volta kernels.
+  shard-equivalence, two-epoch packet loopback, 2-GPU Peer-Capture and split-graph CUDA Graph
+  bit-exact checks for fused `o_proj` (`T=1..4`) / MTP residual (`T=2..4`) / NVFP4 `w2` (`T=1..4`)
+  / MXFP8 `w2` (`T=1..4`) TP2 AR+SConv epilogues and `tp2_packet_allreduce_argmax`, fused QKV+KV
+  write + inline attention prologue checks, long-context adaptive Split-KV (`1,100–1,200` tokens
+  across SWA ring wrap & permuted global pages, plus `4,096` / `4,100`-token global cases), Bitonic
+  Top-8 tie-break checks, fused Group B/C/D & Split-Q AttnRes parity checks, and 16-iteration CUDA
+  Graph replay checks, with **0 B stack / 0 spills** across all modified hot Volta kernels.
 - **Exact token parity vs PyTorch (`tools/reference/inkling2_mini/reference.py`)**: **32/32 exact
   token match** across `TP2 Graph Normal`, `TP2 Eager Normal`, `TP2 Graph DSpark-2`,
   `TP2 Graph DSpark-3`, `TP2 Graph DSpark-5`, `TP2 Graph DSpark-7`, and the Graph-captured Direct

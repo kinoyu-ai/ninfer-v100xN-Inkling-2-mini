@@ -103,9 +103,34 @@ struct SequenceRegions {
     TensorRegion round_mtp_src_idx;
     TensorRegion round_mtp_last_src;
     TensorRegion round_mtp_last_dst;
+    TensorRegion round_dec_meta;       // coalesced single-H2D packet for Decode/Verify
+    TensorRegion round_res_draft_meta; // coalesced single-H2D packet for B=1 fused resolve+draft
 
     std::size_t lane_sconv_floats = 0;
     std::size_t total_bytes       = 0;
+};
+
+struct alignas(16) DecodeMetaPacket {
+    static constexpr int kMaxB = static_cast<int>(kMaximumConcurrency);
+    static constexpr int kMaxT = kMaxB * kMtpMaxBlockSize;
+    std::int32_t positions[kMaxT];
+    std::int32_t tok_lanes[kMaxT];
+    std::int32_t batch_lanes[kMaxB];
+    std::int32_t token_ids[kMaxT]; // token_ids[0] = anchor; token_ids[1..D] written directly by resolve_draft_graph!
+};
+
+struct alignas(16) ResolveDraftMetaPacket {
+    std::int32_t commit_lane;
+    std::int32_t commit_acc;
+    std::int32_t ctx_src_idx[kMtpMaxBlockSize];
+    std::int32_t ctx_pos[kMtpMaxBlockSize];
+    std::int32_t ctx_tok_lanes[kMtpMaxBlockSize];
+    std::int32_t ctx_last_src;
+    std::int32_t ctx_last_dst;
+    std::int32_t draft_anchor;
+    std::int32_t draft_lane;
+    std::int32_t draft_ctx_len;
+    std::int32_t draft_blk_pos[kMtpMaxBlockSize];
 };
 
 struct WorkspaceRegions {
@@ -135,6 +160,7 @@ struct WorkspaceRegions {
     TensorRegion attn_val;
     TensorRegion split_scratch;
     TensorRegion attn_split_done;
+    TensorRegion kv_done;
 
     TensorRegion ctrl_z;
     TensorRegion ctrl_h;
@@ -159,6 +185,7 @@ struct WorkspaceRegions {
     TensorRegion logits_shard_bf16;
     TensorRegion logits_full_bf16;
     TensorRegion fused_tp2_pkt;
+    TensorRegion argmax_tp2_pkt;
 
     // DSpark MTP scratch
     TensorRegion mtp_target_caps; // [H, 4, max_T]
@@ -281,6 +308,12 @@ SequenceRegions build_sequence_regions(const SequenceLayoutSpec& spec) {
     r.round_mtp_src_idx  = b.add_tensor(DType::I32, {max_dec_T}, 256, "round_mtp_src_idx");
     r.round_mtp_last_src = b.add_tensor(DType::I32, {B}, 256, "round_mtp_last_src");
     r.round_mtp_last_dst = b.add_tensor(DType::I32, {B}, 256, "round_mtp_last_dst");
+    r.round_dec_meta =
+        b.add_tensor(DType::U8, {static_cast<std::int32_t>(sizeof(DecodeMetaPacket))}, 256,
+                     "round_dec_meta");
+    r.round_res_draft_meta =
+        b.add_tensor(DType::U8, {static_cast<std::int32_t>(sizeof(ResolveDraftMetaPacket))}, 256,
+                     "round_res_draft_meta");
 
     r.total_bytes = b.finish(256, "inkling2_seq");
     return r;
@@ -335,6 +368,7 @@ WorkspaceRegions build_workspace_regions(const SequenceLayoutSpec& spec) {
     w.split_scratch =
         b.add_tensor(DType::FP32, {kHeadDim + 4, 16, num_q, max_dec_T}, 256, "split_scratch");
     w.attn_split_done = b.add_tensor(DType::I32, {num_q * max_dec_T}, 256, "attn_split_done");
+    w.kv_done         = b.add_tensor(DType::I32, {num_kv}, 256, "kv_done");
 
     w.ctrl_z    = b.add_tensor(DType::BF16, {2 * kHiddenSize, 3 * max_T}, 256, "ctrl_z");
     w.ctrl_h    = b.add_tensor(DType::BF16, {kGateRank, 3 * max_T}, 256, "ctrl_h");
@@ -361,6 +395,9 @@ WorkspaceRegions build_workspace_regions(const SequenceLayoutSpec& spec) {
         w.fused_tp2_pkt = b.add_tensor(
             DType::U8, {static_cast<std::int32_t>(ops::kInkling2FusedTp2PktTotalBytes)}, 256,
             "fused_tp2_pkt");
+        w.argmax_tp2_pkt = b.add_tensor(
+            DType::U8, {static_cast<std::int32_t>(ops::kInkling2ArgmaxPktTotalBytes)}, 256,
+            "argmax_tp2_pkt");
     }
 
     if (spec.mtp_enabled) {
@@ -476,6 +513,8 @@ struct RankState {
     Tensor round_mtp_src_idx;
     Tensor round_mtp_last_src;
     Tensor round_mtp_last_dst;
+    DecodeMetaPacket* dec_meta              = nullptr;
+    ResolveDraftMetaPacket* res_draft_meta  = nullptr;
 
     // Workspace bound tensors
     Tensor cur, prelude, ffn_inp, bank0, bank_out, q_in, k_in, v_in, mlp_in, attn_out, moe_out,
@@ -485,11 +524,13 @@ struct RankState {
     Tensor q_gate_r_sink, k_buf, v_buf, k_dyn, v_dyn, q_clip, rel_bias_f32, attn_val, split_scratch;
     Tensor ctrl_z, ctrl_h, ctrl_gf;
     std::int32_t* attn_split_done = nullptr;
+    std::int32_t* kv_done         = nullptr;
     std::int32_t* ctrl_done       = nullptr;
     ops::Inkling2MoeScratch moe_sc{};
     Tensor moe_router_logits, moe_inter_bf16;
     Tensor logits_shard_f32, logits_shard_bf16, logits_full_bf16;
     Tensor fused_tp2_pkt;
+    Tensor argmax_tp2_pkt;
 
     // MTP workspace
     Tensor mtp_target_caps, mtp_ctx_h, mtp_kv_ctx, mtp_h, mtp_norm, mtp_qkv, mtp_q, mtp_kb, mtp_vb,
@@ -497,9 +538,54 @@ struct RankState {
         mtp_base_logits, mtp_rnn_state, mtp_rnn_z, mtp_rnn_proj, mtp_rnn_latent, mtp_anchor_emb;
 };
 
+struct SingleDeviceGraph {
+    int device           = 0;
+    cudaGraph_t graph    = nullptr;
+    cudaGraphExec_t exec = nullptr;
+
+    SingleDeviceGraph() = default;
+    ~SingleDeviceGraph() noexcept { reset(); }
+    SingleDeviceGraph(const SingleDeviceGraph&)            = delete;
+    SingleDeviceGraph& operator=(const SingleDeviceGraph&) = delete;
+    SingleDeviceGraph(SingleDeviceGraph&& o) noexcept
+        : device(o.device), graph(o.graph), exec(o.exec) {
+        o.graph = nullptr;
+        o.exec  = nullptr;
+    }
+    SingleDeviceGraph& operator=(SingleDeviceGraph&& o) noexcept {
+        if (this != &o) {
+            reset();
+            device  = o.device;
+            graph   = o.graph;
+            exec    = o.exec;
+            o.graph = nullptr;
+            o.exec  = nullptr;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (exec != nullptr || graph != nullptr) {
+            int prev_dev = 0;
+            (void)cudaGetDevice(&prev_dev);
+            (void)cudaSetDevice(device);
+            if (exec != nullptr) {
+                (void)cudaGraphExecDestroy(exec);
+                exec = nullptr;
+            }
+            if (graph != nullptr) {
+                (void)cudaGraphDestroy(graph);
+                graph = nullptr;
+            }
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+};
+
 struct GraphSlot {
     DecodeGraphDefinition def;
     DecodeGraphExecutable exec;
+    std::array<SingleDeviceGraph, 2> split{};
+    bool is_split = false;
     bool captured = false;
 };
 
@@ -566,6 +652,9 @@ public:
             rs.round_mtp_src_idx  = sr.round_mtp_src_idx.bind(s_span);
             rs.round_mtp_last_src = sr.round_mtp_last_src.bind(s_span);
             rs.round_mtp_last_dst = sr.round_mtp_last_dst.bind(s_span);
+            rs.dec_meta = static_cast<DecodeMetaPacket*>(sr.round_dec_meta.bind(s_span).data);
+            rs.res_draft_meta =
+                static_cast<ResolveDraftMetaPacket*>(sr.round_res_draft_meta.bind(s_span).data);
 
             const auto& wr = plan_.ws_regions;
             rs.cur        = wr.cur.bind(w_span);
@@ -597,6 +686,9 @@ public:
             Tensor asd         = wr.attn_split_done.bind(w_span);
             rs.attn_split_done = static_cast<std::int32_t*>(asd.data);
             CUDA_CHECK(cudaMemsetAsync(rs.attn_split_done, 0, asd.bytes(), rs.dev->stream));
+            Tensor kd  = wr.kv_done.bind(w_span);
+            rs.kv_done = static_cast<std::int32_t*>(kd.data);
+            CUDA_CHECK(cudaMemsetAsync(rs.kv_done, 0, kd.bytes(), rs.dev->stream));
             rs.ctrl_z    = wr.ctrl_z.bind(w_span);
             rs.ctrl_h    = wr.ctrl_h.bind(w_span);
             rs.ctrl_gf   = wr.ctrl_gf.bind(w_span);
@@ -630,6 +722,14 @@ public:
                     static_cast<std::uint8_t*>(rs.fused_tp2_pkt.data) +
                         ops::kInkling2FusedTp2PktPayloadBytes,
                     0, ops::kInkling2FusedTp2PktEpochBytes, rs.dev->stream));
+
+                rs.argmax_tp2_pkt = wr.argmax_tp2_pkt.bind(w_span);
+                CUDA_CHECK(cudaMemsetAsync(rs.argmax_tp2_pkt.data, 0xff,
+                                           ops::kInkling2ArgmaxPktPayloadBytes, rs.dev->stream));
+                CUDA_CHECK(cudaMemsetAsync(
+                    static_cast<std::uint8_t*>(rs.argmax_tp2_pkt.data) +
+                        ops::kInkling2ArgmaxPktPayloadBytes,
+                    0, ops::kInkling2ArgmaxPktEpochBytes, rs.dev->stream));
             }
 
             // Build pre-rearranged cross-pass query blocks [4, 2304] per core layer (idx 0..11)
@@ -703,11 +803,22 @@ public:
             can_fuse_t1_oproj_ar_sconv_ =
                 ops::inkling2_can_fuse_tp2_ar_sconv_t1_oproj(ranks_[0].dev->device) &&
                 ops::inkling2_can_fuse_tp2_ar_sconv_t1_oproj(ranks_[1].dev->device);
+            can_fuse_small_t_oproj_ar_sconv_ =
+                ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(ranks_[0].dev->device) &&
+                ops::inkling2_can_fuse_tp2_ar_sconv_small_t_oproj(ranks_[1].dev->device);
             can_fuse_t1_moe_ar_sconv_ =
                 ops::inkling2_can_fuse_tp2_ar_sconv_t1_moe(ranks_[0].dev->device) &&
                 ops::inkling2_can_fuse_tp2_ar_sconv_t1_moe(ranks_[1].dev->device);
+            can_fuse_small_t_moe_ar_sconv_ =
+                ops::inkling2_can_fuse_tp2_ar_sconv_small_t_moe(ranks_[0].dev->device) &&
+                ops::inkling2_can_fuse_tp2_ar_sconv_small_t_moe(ranks_[1].dev->device);
+            if (peer_events_->direct_peer_access()) {
+                can_packet_argmax_   = true;
+                can_split_tp2_graph_ = use_cuda_graph_;
+            }
         }
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+        CUDA_CHECK(cudaHostAlloc(&pinned_io_, sizeof(PinnedRoundIO), cudaHostAllocDefault));
     }
 
     ~ProgramImpl() noexcept {
@@ -715,6 +826,10 @@ public:
             try {
                 ranks_[static_cast<std::size_t>(r)].dev->synchronize();
             } catch (...) {}
+        }
+        if (pinned_io_ != nullptr) {
+            (void)cudaFreeHost(pinned_io_);
+            pinned_io_ = nullptr;
         }
     }
 
@@ -803,6 +918,7 @@ public:
     runtime::PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt&& prompt,
                                                   RequestPlan&& plan,
                                                   runtime::TransientRegion /*transient*/) {
+        flush_in_flight_draft(lanes_[0]);
         auto& st = lanes_[lane];
         clear_lane(lane);
         st.active            = true;
@@ -902,25 +1018,34 @@ public:
             const int V = static_cast<int>(draft_tokens_) + 1; // verify_len (e.g. 8)
             pending_tokens_.assign(static_cast<std::size_t>(B * V), 0);
 
+            // Fast zero-sync pipelined path for B == 1, lane 0: resolve_draft_graphs_[acc-1]
+            // already wrote token_ids[1..D] into rs.dec_meta->token_ids[1..D] on BOTH ranks
+            // and queued async D2H into pinned_io_->draft_out! Copy only the prefix up through
+            // token_ids[0] so verify_graphs_[0] launches back-to-back with zero host sync!
+            const bool pipelined_b1 =
+                (B == 1 && lanes[0] == 0 && lanes_[0].draft_in_flight && verify_graphs_[0].captured);
+            if (!pipelined_b1) { flush_in_flight_draft(lanes_[0]); }
+
             // Ensure KV pages materialized for [seq_len .. seq_len + V) on every rank
-            std::vector<std::int32_t> h_ids(static_cast<std::size_t>(B * V));
-            std::vector<std::int32_t> h_pos(static_cast<std::size_t>(B * V));
-            std::vector<std::int32_t> h_tok_lanes(static_cast<std::size_t>(B * V));
-            std::vector<std::int32_t> h_batch_lanes(static_cast<std::size_t>(B));
+            auto& dm            = pinned_io_->dec_meta;
+            auto* h_ids         = dm.token_ids;
+            auto* h_pos         = dm.positions;
+            auto* h_tok_lanes   = dm.tok_lanes;
+            auto* h_batch_lanes = dm.batch_lanes;
 
             for (int b = 0; b < B; ++b) {
                 const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
                 auto& st              = lanes_[l];
-                h_batch_lanes[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(l);
-                h_ids[static_cast<std::size_t>(b * V + 0)] = st.last_token;
-                for (int d = 0; d < static_cast<int>(draft_tokens_); ++d) {
-                    h_ids[static_cast<std::size_t>(b * V + 1 + d)] =
-                        st.draft_tokens[static_cast<std::size_t>(d)];
+                h_batch_lanes[b]      = static_cast<std::int32_t>(l);
+                h_ids[b * V + 0]      = st.last_token;
+                if (!pipelined_b1) {
+                    for (int d = 0; d < static_cast<int>(draft_tokens_); ++d) {
+                        h_ids[b * V + 1 + d] = st.draft_tokens[static_cast<std::size_t>(d)];
+                    }
                 }
                 for (int v = 0; v < V; ++v) {
-                    h_pos[static_cast<std::size_t>(b * V + v)] =
-                        static_cast<std::int32_t>(st.seq_len) + v;
-                    h_tok_lanes[static_cast<std::size_t>(b * V + v)] = static_cast<std::int32_t>(l);
+                    h_pos[b * V + v]       = static_cast<std::int32_t>(st.seq_len) + v;
+                    h_tok_lanes[b * V + v] = static_cast<std::int32_t>(l);
                 }
                 for (int r = 0; r < tp_; ++r) {
                     auto& rs = ranks_[static_cast<std::size_t>(r)];
@@ -929,37 +1054,37 @@ public:
                                      st.seq_len + static_cast<std::uint32_t>(V), rs.dev->stream);
                 }
             }
-            CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
-            // Upload round metadata to all ranks
+            const std::size_t bv_bytes = static_cast<std::size_t>(B * V) * sizeof(std::int32_t);
+            const std::size_t h2d_bytes =
+                pipelined_b1 ? (offsetof(DecodeMetaPacket, token_ids) + sizeof(std::int32_t))
+                             : sizeof(DecodeMetaPacket);
             for (int r = 0; r < tp_; ++r) {
                 auto& rs = ranks_[static_cast<std::size_t>(r)];
                 CUDA_CHECK(cudaSetDevice(rs.dev->device));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_token_ids.data, h_ids.data(),
-                                           h_ids.size() * sizeof(std::int32_t),
-                                           cudaMemcpyHostToDevice, rs.dev->stream));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos.data(),
-                                           h_pos.size() * sizeof(std::int32_t),
-                                           cudaMemcpyHostToDevice, rs.dev->stream));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_tok_lanes.data(),
-                                           h_tok_lanes.size() * sizeof(std::int32_t),
-                                           cudaMemcpyHostToDevice, rs.dev->stream));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_batch_lanes.data(),
-                                           h_batch_lanes.size() * sizeof(std::int32_t),
-                                           cudaMemcpyHostToDevice, rs.dev->stream));
+                CUDA_CHECK(cudaMemcpyAsync(rs.dec_meta, &dm, h2d_bytes, cudaMemcpyHostToDevice,
+                                           rs.dev->stream));
             }
             CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
             // Run target verify forward (captured CUDA Graph per batch size B!)
             run_verify_step_maybe_graph(B, V);
 
-            // Download B * V predicted target tokens from rank 0
-            std::vector<std::int32_t> target_preds(static_cast<std::size_t>(B * V));
-            CUDA_CHECK(cudaMemcpyAsync(target_preds.data(), ranks_[0].round_winner_ids.data,
-                                       target_preds.size() * sizeof(std::int32_t),
+            // Download B * V predicted target tokens from rank 0 into pinned buffer
+            auto* target_preds = pinned_io_->dec_out;
+            CUDA_CHECK(cudaMemcpyAsync(target_preds, ranks_[0].round_winner_ids.data, bv_bytes,
                                        cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
             ranks_[0].dev->synchronize();
             if (!use_cuda_graph_ && tp_ == 2) { ranks_[1].dev->synchronize(); }
+
+            if (pipelined_b1) {
+                auto& st             = lanes_[0];
+                const auto* h_drafts = pinned_io_->draft_out;
+                for (int d = 0; d < static_cast<int>(draft_tokens_); ++d) {
+                    st.draft_tokens[static_cast<std::size_t>(d)] = h_drafts[d];
+                }
+                st.draft_in_flight = false;
+            }
 
             // Verify drafts against target greedy predictions
             for (int b = 0; b < B; ++b) {
@@ -970,7 +1095,7 @@ public:
                                                           .generated_tokens_remaining));
                 int acc = 0;
                 for (int d = 0; d < static_cast<int>(draft_tokens_) && (acc + 1) < max_emit; ++d) {
-                    const TokenId pred = target_preds[static_cast<std::size_t>(b * V + d)];
+                    const TokenId pred = target_preds[b * V + d];
                     if (pred == st.draft_tokens[static_cast<std::size_t>(d)]) {
                         pending_tokens_[static_cast<std::size_t>(b * V + acc)] = pred;
                         ++acc;
@@ -980,8 +1105,7 @@ public:
                     }
                 }
                 // Bonus / correction token at index `acc`
-                pending_tokens_[static_cast<std::size_t>(b * V + acc)] =
-                    target_preds[static_cast<std::size_t>(b * V + acc)];
+                pending_tokens_[static_cast<std::size_t>(b * V + acc)] = target_preds[b * V + acc];
                 const int emitted = acc + 1;
                 pending_emitted_counts_[static_cast<std::size_t>(b)] = emitted;
                 ++st.spec_stats.rounds;
@@ -1001,18 +1125,22 @@ public:
         }
 
         // ---- Ordinary 1-token batched decode ----
+        flush_in_flight_draft(lanes_[0]);
         pending_tokens_.assign(static_cast<std::size_t>(B), 0);
-        std::vector<std::int32_t> h_ids(static_cast<std::size_t>(B));
-        std::vector<std::int32_t> h_pos(static_cast<std::size_t>(B));
-        std::vector<std::int32_t> h_lanes(static_cast<std::size_t>(B));
+        auto& dm            = pinned_io_->dec_meta;
+        auto* h_ids         = dm.token_ids;
+        auto* h_pos         = dm.positions;
+        auto* h_tok_lanes   = dm.tok_lanes;
+        auto* h_batch_lanes = dm.batch_lanes;
 
         for (int b = 0; b < B; ++b) {
             const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
             auto& st              = lanes_[l];
             if (mtp_enabled_) { ++st.spec_stats.fallback_steps; }
-            h_ids[static_cast<std::size_t>(b)]   = st.last_token;
-            h_pos[static_cast<std::size_t>(b)]   = static_cast<std::int32_t>(st.seq_len);
-            h_lanes[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(l);
+            h_ids[b]         = st.last_token;
+            h_pos[b]         = static_cast<std::int32_t>(st.seq_len);
+            h_tok_lanes[b]   = static_cast<std::int32_t>(l);
+            h_batch_lanes[b] = static_cast<std::int32_t>(l);
             for (int r = 0; r < tp_; ++r) {
                 auto& rs = ranks_[static_cast<std::size_t>(r)];
                 CUDA_CHECK(cudaSetDevice(rs.dev->device));
@@ -1020,33 +1148,25 @@ public:
                                  rs.dev->stream);
             }
         }
-        CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
+        const std::size_t b_bytes = static_cast<std::size_t>(B) * sizeof(std::int32_t);
         for (int r = 0; r < tp_; ++r) {
             auto& rs = ranks_[static_cast<std::size_t>(r)];
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_token_ids.data, h_ids.data(),
-                                       h_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
-                                       rs.dev->stream));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos.data(),
-                                       h_pos.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
-                                       rs.dev->stream));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_lanes.data(),
-                                       h_lanes.size() * sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, rs.dev->stream));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_lanes.data(),
-                                       h_lanes.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.dec_meta, &dm, sizeof(DecodeMetaPacket),
                                        cudaMemcpyHostToDevice, rs.dev->stream));
         }
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
         if (all_greedy && !logits_capture_enabled_) {
             run_decode_greedy_maybe_graph(B);
-            CUDA_CHECK(cudaMemcpyAsync(pending_tokens_.data(), ranks_[0].round_winner_ids.data,
-                                       static_cast<std::size_t>(B) * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(pinned_io_->dec_out, ranks_[0].round_winner_ids.data, b_bytes,
                                        cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
             ranks_[0].dev->synchronize();
             if (!use_cuda_graph_ && tp_ == 2) { ranks_[1].dev->synchronize(); }
+            for (int b = 0; b < B; ++b) {
+                pending_tokens_[static_cast<std::size_t>(b)] = pinned_io_->dec_out[b];
+            }
         } else {
             // Graph-captured forward + direct BF16 unembed + gather, then rank-0 stochastic sample!
             run_decode_logits_maybe_graph(B);
@@ -1073,26 +1193,96 @@ public:
         const int V   = pending_was_spec_ ? (static_cast<int>(draft_tokens_) + 1) : 1;
 
         if (pending_was_spec_) {
-            // 1. Commit SConv verify states for all B lanes in ONE launch per rank!
-            std::vector<std::int32_t> h_batch_lanes(static_cast<std::size_t>(B));
-            std::vector<std::int32_t> h_acc(static_cast<std::size_t>(B));
-            for (int b = 0; b < B; ++b) {
-                h_batch_lanes[static_cast<std::size_t>(b)] =
-                    static_cast<std::int32_t>(lanes[static_cast<std::size_t>(b)]);
-                h_acc[static_cast<std::size_t>(b)] =
-                    (cancelled[static_cast<std::size_t>(b)] != 0 ||
-                     terminal[static_cast<std::size_t>(b)] != 0)
-                        ? 0
-                        : static_cast<std::int32_t>(accepted_tokens[static_cast<std::size_t>(b)]);
+            // Fast path for B == 1 continuing on lane 0 with CUDA Graphs: fuse sconv_commit +
+            // append_mtp_ctx + f_rnn update + DSpark draft into ONE captured graph per acc in [1..V],
+            // fed by ONE 148-byte H2D copy per rank (eliminates ~212 us eager gap + 11 H2Ds)!
+            if (B == 1 && use_cuda_graph_ && cancelled[0] == 0 && terminal[0] == 0 &&
+                lanes[0] == 0) {
+                const int acc = static_cast<int>(accepted_tokens[0]);
+                if (acc >= 1 && acc <= kMtpMaxBlockSize) {
+                    auto& st = lanes_[0];
+                    const std::uint32_t old_seq = st.seq_len;
+                    const std::uint32_t new_seq = old_seq + static_cast<std::uint32_t>(acc);
+                    const TokenId new_last      = pending_tokens_[static_cast<std::size_t>(acc - 1)];
+                    const int D                 = static_cast<int>(draft_tokens_);
+                    const int blk               = D + 1;
+
+                    auto& rm        = pinned_io_->res_draft_meta;
+                    rm.commit_lane  = 0;
+                    rm.commit_acc   = acc;
+                    for (int i = 0; i < acc; ++i) {
+                        rm.ctx_src_idx[i]   = i;
+                        rm.ctx_pos[i]       = static_cast<std::int32_t>(old_seq) + i;
+                        rm.ctx_tok_lanes[i] = 0;
+                    }
+                    rm.ctx_last_src  = acc - 1;
+                    rm.ctx_last_dst  = 0;
+                    rm.draft_anchor  = new_last;
+                    rm.draft_lane    = 0;
+                    rm.draft_ctx_len = static_cast<std::int32_t>(new_seq);
+                    for (int s_i = 0; s_i < blk; ++s_i) {
+                        rm.draft_blk_pos[s_i] = static_cast<std::int32_t>(new_seq) + s_i;
+                    }
+
+                    for (int r = 0; r < tp_; ++r) {
+                        auto& rs = ranks_[static_cast<std::size_t>(r)];
+                        CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                        ensure_kv_tokens(st.mtp_kv_alloc[static_cast<std::size_t>(r)], new_seq,
+                                         rs.dev->stream);
+                        CUDA_CHECK(cudaMemcpyAsync(rs.res_draft_meta, &rm,
+                                                   sizeof(ResolveDraftMetaPacket),
+                                                   cudaMemcpyHostToDevice, rs.dev->stream));
+                    }
+                    CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+
+                    st.seq_len         = new_seq;
+                    st.last_token      = new_last;
+                    st.has_draft       = false;
+                    st.draft_in_flight = false;
+
+                    auto& slot              = resolve_draft_graphs_[static_cast<std::size_t>(acc - 1)];
+                    const bool was_captured = slot.captured;
+                    run_graph_or_eager(slot, [&] { run_resolve_and_draft_b1_body(acc); },
+                                       /*allow_split=*/true);
+
+                    auto* h_drafts = pinned_io_->draft_out;
+                    CUDA_CHECK(cudaMemcpyAsync(h_drafts, ranks_[0].dec_meta->token_ids + 1,
+                                               static_cast<std::size_t>(D) * sizeof(std::int32_t),
+                                               cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
+                    if (was_captured && verify_graphs_[0].captured) {
+                        st.has_draft       = true;
+                        st.draft_in_flight = true;
+                    } else {
+                        ranks_[0].dev->synchronize();
+                        for (int step = 0; step < D; ++step) {
+                            st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+                        }
+                        st.has_draft = true;
+                    }
+
+                    const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+                    st.timings.decode_seconds += dt;
+                    return;
+                }
             }
+
+            // 1. Commit SConv verify states for all B lanes in ONE launch per rank!
+            auto* h_batch_lanes = pinned_io_->commit_lanes;
+            auto* h_acc         = pinned_io_->commit_acc;
+            for (int b = 0; b < B; ++b) {
+                h_batch_lanes[b] = static_cast<std::int32_t>(lanes[static_cast<std::size_t>(b)]);
+                h_acc[b] = (cancelled[static_cast<std::size_t>(b)] != 0 ||
+                            terminal[static_cast<std::size_t>(b)] != 0)
+                               ? 0
+                               : static_cast<std::int32_t>(accepted_tokens[static_cast<std::size_t>(b)]);
+            }
+            const std::size_t b_bytes = static_cast<std::size_t>(B) * sizeof(std::int32_t);
             for (int r = 0; r < tp_; ++r) {
                 auto& rs = ranks_[static_cast<std::size_t>(r)];
                 CUDA_CHECK(cudaSetDevice(rs.dev->device));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_batch_lanes.data(),
-                                           h_batch_lanes.size() * sizeof(std::int32_t),
+                CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_batch_lanes, b_bytes,
                                            cudaMemcpyHostToDevice, rs.dev->stream));
-                CUDA_CHECK(cudaMemcpyAsync(rs.round_acc_counts.data, h_acc.data(),
-                                           h_acc.size() * sizeof(std::int32_t),
+                CUDA_CHECK(cudaMemcpyAsync(rs.round_acc_counts.data, h_acc, b_bytes,
                                            cudaMemcpyHostToDevice, rs.dev->stream));
                 ops::inkling2_sconv_commit_verify(
                     static_cast<float*>(rs.sconv_state.data),
@@ -1138,7 +1328,7 @@ public:
             }
             if (continuing_lanes.empty()) {
                 ranks_[0].dev->synchronize();
-                if (!use_cuda_graph_ && tp_ == 2) { ranks_[1].dev->synchronize(); }
+                if (tp_ == 2) { ranks_[1].dev->synchronize(); }
             }
         } else {
             std::vector<std::uint32_t> mtp_lanes;
@@ -1226,6 +1416,7 @@ private:
         bool active             = false;
         bool prefilling         = false;
         bool has_draft          = false;
+        bool draft_in_flight    = false;
         std::vector<TokenId> prompt_tokens;
         runtime::ResolvedExecutionOptions options;
         std::uint32_t reserved_pages = 0;
@@ -1239,16 +1430,34 @@ private:
         SpeculativeStats spec_stats;
     };
 
+    void flush_in_flight_draft(LaneState& st) {
+        if (!st.draft_in_flight) { return; }
+        ranks_[0].dev->synchronize();
+        const auto* h_drafts = pinned_io_->draft_out;
+        for (int step = 0; step < static_cast<int>(draft_tokens_); ++step) {
+            st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+        }
+        st.draft_in_flight = false;
+    }
+
     void clear_lane(std::uint32_t lane) noexcept {
         if (lane >= max_concurrency_) { return; }
         auto& st = lanes_[lane];
+        if (st.draft_in_flight) {
+            try {
+                flush_in_flight_draft(st);
+            } catch (...) {
+                st.draft_in_flight = false;
+            }
+        }
         for (int r = 0; r < tp_; ++r) {
             st.kv_alloc[static_cast<std::size_t>(r)].release();
             st.mtp_kv_alloc[static_cast<std::size_t>(r)].release();
         }
-        st.active         = false;
-        st.prefilling     = false;
-        st.has_draft      = false;
+        st.active          = false;
+        st.prefilling      = false;
+        st.has_draft       = false;
+        st.draft_in_flight = false;
         st.prompt_tokens.clear();
         st.prefill_cursor = 0;
         st.seq_len        = 0;
@@ -1321,7 +1530,10 @@ private:
         for (int r = 0; r < tp_; ++r) {
             auto& rs = ranks_[static_cast<std::size_t>(r)];
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
-            Tensor tids(rs.round_token_ids.data, DType::I32, {T});
+            void* tok_ids_ptr = (mode == ForwardMode::Prefill)
+                                    ? rs.round_token_ids.data
+                                    : static_cast<void*>(rs.dec_meta->token_ids);
+            Tensor tids(tok_ids_ptr, DType::I32, {T});
             ops::inkling2_embed_gather_shard(tids, rs.model->embed, rs.model->vocab_off,
                                              rs.model->vocab_rows, cur_pair[r], rs.dev->stream);
         }
@@ -1377,8 +1589,20 @@ private:
                 can_fuse_tp2_ar_sconv_decode || can_fuse_tp2_ar_sconv_verify;
             const bool fuse_t1_oproj_ar =
                 (can_fuse_tp2_ar_sconv_decode && T == 1 && can_fuse_t1_oproj_ar_sconv_);
+            const bool fuse_small_t_oproj_ar =
+                (tp_ == 2 && can_fuse_small_t_oproj_ar_sconv_ && T >= 2 && T <= 4 &&
+                 ((can_fuse_tp2_ar_sconv_decode && batch_size == T) ||
+                  (can_fuse_tp2_ar_sconv_verify && batch_size == 1)));
             const bool fuse_t1_moe_ar =
                 (can_fuse_tp2_ar_sconv_decode && T == 1 && can_fuse_t1_moe_ar_sconv_);
+            const bool fuse_small_t_moe_ar =
+                (tp_ == 2 && can_fuse_small_t_moe_ar_sconv_ && T >= 2 && T <= 4 &&
+                 ((can_fuse_tp2_ar_sconv_decode && batch_size == T) ||
+                  (can_fuse_tp2_ar_sconv_verify && batch_size == 1)));
+            const bool fuse_moe_ar = fuse_t1_moe_ar || fuse_small_t_moe_ar;
+            const bool fuse_qkv_kv_and_attn =
+                (mode != ForwardMode::Prefill && T >= 1 && T <= 8 &&
+                 (T == 1 || (ranks_[0].model->num_kv_heads & 1) == 0));
 
             // --- Part A: Pre-Attention (AttnRes, Cross-Pass Control, Input Norm, Projections, SConv, Attention, O-proj) ---
             for (int r = 0; r < tp_; ++r) {
@@ -1463,44 +1687,25 @@ private:
                 Tensor v_dyn_t            = slice_t(rs.v_dyn, 4 * rs.model->num_kv_heads);
                 const bool fuse_5way_qkv  = (mode != ForwardMode::Prefill && !is_local);
 
-                if (fuse_5way_qkv) {
-                    ops::inkling2_bf16_linear_5way(
-                        q_in_t, lw.q_gate_r_sink, qgrs_t, *k_src_proj, lw.k_proj, k_t,
-                        *v_src_proj, lw.v_proj, v_t, *k_src_proj, lw.k_sconv_proj, k_dyn_t,
-                        *v_src_proj, lw.v_sconv_proj, v_dyn_t, s);
-                } else {
-                    ops::inkling2_bf16_linear_triple(q_in_t, lw.q_gate_r_sink, qgrs_t,
-                                                     *k_src_proj, lw.k_proj, k_t,
-                                                     *v_src_proj, lw.v_proj, v_t, s);
-                }
-
-                // K/V causal short convolutions (W = 4):
-                // Prefill uses separate sconv; Decode & Verify fuse K/V SConv directly into attn_prologue!
                 float* sconv_base  = static_cast<float*>(rs.sconv_state.data);
                 float* verify_base = mtp_enabled_ ? static_cast<float*>(rs.sconv_verify.data) : nullptr;
-                const auto* batch_lanes = static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
-                const auto* tok_lanes   = static_cast<const std::int32_t*>(rs.round_tok_lanes.data);
-                const auto* positions   = static_cast<const std::int32_t*>(rs.round_positions.data);
+                const auto* batch_lanes =
+                    (mode == ForwardMode::Prefill)
+                        ? static_cast<const std::int32_t*>(rs.round_batch_lanes.data)
+                        : rs.dec_meta->batch_lanes;
+                const auto* tok_lanes =
+                    (mode == ForwardMode::Prefill)
+                        ? static_cast<const std::int32_t*>(rs.round_tok_lanes.data)
+                        : rs.dec_meta->tok_lanes;
+                const auto* positions =
+                    (mode == ForwardMode::Prefill)
+                        ? static_cast<const std::int32_t*>(rs.round_positions.data)
+                        : rs.dec_meta->positions;
+                const ops::Inkling2KvTarget kv = make_kv_target(rs, il);
 
                 ops::Inkling2AttnSconvArgs fused_sconv{};
                 const ops::Inkling2AttnSconvArgs* fused_sconv_ptr = nullptr;
-
-                if (mode == ForwardMode::Prefill) {
-                    float* lane_st = sconv_base + static_cast<std::size_t>(prefill_lane) * lane_sconv_stride;
-                    if (is_local) {
-                        ops::inkling2_sconv_static_prefill(k_t, lw.k_sconv, lane_st + k_off, k_t, nullptr, s);
-                        ops::inkling2_sconv_static_prefill(v_t, lw.v_sconv, lane_st + v_off, v_t, nullptr, s);
-                    } else {
-                        ops::inkling2_bf16_linear_pair(*k_src_proj, lw.k_sconv_proj, k_dyn_t,
-                                                       *v_src_proj, lw.v_sconv_proj, v_dyn_t, s);
-                        ops::inkling2_sconv_dynamic_prefill(k_t, k_dyn_t, lw.k_sconv,
-                                                            rs.model->num_kv_heads, lane_st + k_off,
-                                                            k_t, s);
-                        ops::inkling2_sconv_dynamic_prefill(v_t, v_dyn_t, lw.v_sconv,
-                                                            rs.model->num_kv_heads, lane_st + v_off,
-                                                            v_t, s);
-                    }
-                } else {
+                if (mode != ForwardMode::Prefill) {
                     fused_sconv.is_dynamic     = !is_local;
                     fused_sconv.k_weight       = lw.k_sconv.data;
                     fused_sconv.v_weight       = lw.v_sconv.data;
@@ -1520,34 +1725,92 @@ private:
                     fused_sconv_ptr = &fused_sconv;
                 }
 
-                // Attention prologue: Q/R L2-clip (+tau), fused K/V SConv + K clip + V RMSNorm -> KV, R@proj -> rel_bias
-                const ops::Inkling2KvTarget kv = make_kv_target(rs, il);
+                ops::Inkling2QkvKvWriteArgs kv_write{};
+                const ops::Inkling2QkvKvWriteArgs* kv_write_ptr = nullptr;
+                if (fuse_qkv_kv_and_attn) {
+                    kv_write.kv                = kv;
+                    kv_write.sconv             = fused_sconv;
+                    kv_write.positions         = positions;
+                    kv_write.tok_lanes         = tok_lanes;
+                    kv_write.kv_done           = rs.kv_done;
+                    kv_write.num_kv_heads      = rs.model->num_kv_heads;
+                    kv_write.qk_clip_threshold = kQkClipThreshold;
+                    kv_write.eps               = kRmsNormEps;
+                    kv_write_ptr               = &kv_write;
+                }
+
+                if (fuse_5way_qkv) {
+                    ops::inkling2_bf16_linear_5way(
+                        q_in_t, lw.q_gate_r_sink, qgrs_t, *k_src_proj, lw.k_proj, k_t,
+                        *v_src_proj, lw.v_proj, v_t, *k_src_proj, lw.k_sconv_proj, k_dyn_t,
+                        *v_src_proj, lw.v_sconv_proj, v_dyn_t, s, kv_write_ptr);
+                } else {
+                    ops::inkling2_bf16_linear_triple(q_in_t, lw.q_gate_r_sink, qgrs_t,
+                                                     *k_src_proj, lw.k_proj, k_t,
+                                                     *v_src_proj, lw.v_proj, v_t, s, kv_write_ptr);
+                }
+
+                if (mode == ForwardMode::Prefill) {
+                    float* lane_st = sconv_base + static_cast<std::size_t>(prefill_lane) * lane_sconv_stride;
+                    if (is_local) {
+                        ops::inkling2_sconv_static_prefill(k_t, lw.k_sconv, lane_st + k_off, k_t, nullptr, s);
+                        ops::inkling2_sconv_static_prefill(v_t, lw.v_sconv, lane_st + v_off, v_t, nullptr, s);
+                    } else {
+                        ops::inkling2_bf16_linear_pair(*k_src_proj, lw.k_sconv_proj, k_dyn_t,
+                                                       *v_src_proj, lw.v_sconv_proj, v_dyn_t, s);
+                        ops::inkling2_sconv_dynamic_prefill(k_t, k_dyn_t, lw.k_sconv,
+                                                            rs.model->num_kv_heads, lane_st + k_off,
+                                                            k_t, s);
+                        ops::inkling2_sconv_dynamic_prefill(v_t, v_dyn_t, lw.v_sconv,
+                                                            rs.model->num_kv_heads, lane_st + v_off,
+                                                            v_t, s);
+                    }
+                }
+
+                // Attention prologue + Attention kernel + fused sigmoid(gate):
+                // When fuse_qkv_kv_and_attn is active (Decode/Verify T<=8), K/V SConv+KV write already
+                // ran overlapped inside QKV and Q/R-clip+rel_bias run inline inside 8-warp attention
+                // (ZERO attn_prologue launches across all 48 layers!).
                 Tensor q_clip_t(rs.q_clip.data, DType::BF16, {kHeadDim, rs.model->num_q_heads, T});
                 Tensor rb_t(rs.rel_bias_f32.data, DType::FP32,
                             {kRelExtent, rs.model->num_q_heads, T});
-                ops::inkling2_attn_prologue(qgrs_t, k_t, v_t, lw.q_clip_scale, lw.rel_clip_scale,
-                                            lw.rel_logits_proj, positions, tok_lanes, T,
-                                            rs.model->num_q_heads, rs.model->num_kv_heads, kv,
-                                            is_local, kQkClipThreshold, kRelClipThreshold,
-                                            kLogScalingFloor, kLogScalingAlpha, kRmsNormEps,
-                                            q_clip_t, rb_t, s, fused_sconv_ptr);
+                if (!fuse_qkv_kv_and_attn) {
+                    ops::inkling2_attn_prologue(qgrs_t, k_t, v_t, lw.q_clip_scale, lw.rel_clip_scale,
+                                                lw.rel_logits_proj, positions, tok_lanes, T,
+                                                rs.model->num_q_heads, rs.model->num_kv_heads, kv,
+                                                is_local, kQkClipThreshold, kRelClipThreshold,
+                                                kLogScalingFloor, kLogScalingAlpha, kRmsNormEps,
+                                                q_clip_t, rb_t, s, fused_sconv_ptr);
+                }
 
-                // Attention kernel + fused sigmoid(gate) (single-launch adaptive Last-CTA Split-KV!)
                 Tensor aval_t = slice_t(rs.attn_val, q_n);
                 if (mode == ForwardMode::Prefill) {
                     ops::inkling2_attn_prefill(q_clip_t, qgrs_t, rb_t, kv, prefill_lane,
                                                prefill_start_pos, T, rs.model->num_q_heads,
                                                rs.model->num_kv_heads, kSwaWindow, aval_t, s);
                 } else {
+                    ops::Inkling2AttnFusedPrologueArgs fused_pro{};
+                    const ops::Inkling2AttnFusedPrologueArgs* fused_pro_ptr = nullptr;
+                    if (fuse_qkv_kv_and_attn) {
+                        fused_pro.q_clip_scale       = lw.q_clip_scale.data;
+                        fused_pro.rel_clip_scale     = lw.rel_clip_scale.data;
+                        fused_pro.rel_logits_proj    = lw.rel_logits_proj.data;
+                        fused_pro.qk_clip_threshold  = kQkClipThreshold;
+                        fused_pro.rel_clip_threshold = kRelClipThreshold;
+                        fused_pro.log_floor          = kLogScalingFloor;
+                        fused_pro.log_alpha          = kLogScalingAlpha;
+                        fused_pro.eps                = kRmsNormEps;
+                        fused_pro_ptr                = &fused_pro;
+                    }
                     ops::inkling2_attn_decode_verify(
                         q_clip_t, qgrs_t, rb_t, kv, batch_lanes, positions, batch_size, q_per_lane,
                         rs.model->num_q_heads, rs.model->num_kv_heads, kSwaWindow,
                         static_cast<float*>(rs.split_scratch.data), 16, aval_t, s,
-                        rs.attn_split_done);
+                        rs.attn_split_done, fused_pro_ptr);
                 }
 
-                // O projection (row-parallel); fused directly with TP2 AR+SConv at T==1 when qualified
-                if (!fuse_t1_oproj_ar) {
+                // O projection (row-parallel); fused directly with TP2 AR+SConv at T in [1..4] when qualified
+                if (!fuse_t1_oproj_ar && !fuse_small_t_oproj_ar) {
                     ops::inkling2_bf16_linear(aval_t, lw.o_proj, attn_pair[r], s);
                 }
             }
@@ -1566,7 +1829,7 @@ private:
                     ar.pkt_peer     = ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data;
                     ar.sconv_weight = lw.attn_sconv.data;
                     ar.state_pool   = static_cast<float*>(rs.sconv_state.data) + attn_off;
-                    ar.lane_ids     = static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
+                    ar.lane_ids     = rs.dec_meta->batch_lanes;
                     ar.lane_stride  = lane_sconv_stride;
                     if (is_block_boundary) {
                         ar.block_copy_src = cur_pair[r].data;
@@ -1576,6 +1839,35 @@ private:
                     }
                     ops::inkling2_bf16_linear_tp2_ar_sconv_t1(aval_t, lw.o_proj, ar, ffn_t,
                                                               rs.dev->stream);
+                }
+            } else if (fuse_small_t_oproj_ar) {
+                for (int r = 0; r < 2; ++r) {
+                    auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                    const auto& lw = rs.model->layers[static_cast<std::size_t>(ip)];
+                    CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                    const std::int32_t q_n = rs.model->num_q_heads * kHeadDim;
+                    Tensor aval_t          = slice_t(rs.attn_val, q_n);
+                    Tensor ffn_t           = slice_t(rs.ffn_inp, kHiddenSize);
+                    ops::Inkling2Tp2ArSconvArgs ar{};
+                    ar.pkt_local      = rs.fused_tp2_pkt.data;
+                    ar.pkt_peer       = ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data;
+                    ar.sconv_weight   = lw.attn_sconv.data;
+                    ar.state_pool     = static_cast<float*>(rs.sconv_state.data) + attn_off;
+                    ar.verify_pool    = (mode == ForwardMode::Verify)
+                                            ? (static_cast<float*>(rs.sconv_verify.data) + attn_off)
+                                            : nullptr;
+                    ar.lane_ids       = rs.dec_meta->batch_lanes;
+                    ar.lane_stride    = lane_sconv_stride;
+                    ar.max_verify_len = kMtpMaxBlockSize;
+                    if (is_block_boundary) {
+                        ar.block_copy_src = cur_pair[r].data;
+                        ar.block_copy_dst = rs.blocks[static_cast<std::size_t>(num_blocks)].data;
+                    } else {
+                        ar.residual_add = cur_pair[r].data;
+                    }
+                    ops::inkling2_bf16_linear_tp2_ar_sconv_small_t(aval_t, lw.o_proj, ar,
+                                                                   batch_size, ffn_t,
+                                                                   rs.dev->stream);
                 }
             } else if (can_fuse_tp2_ar_sconv_decode) {
                 for (int r = 0; r < 2; ++r) {
@@ -1591,7 +1883,7 @@ private:
                         attn_pair[r], peer_events_->packet_storage(r),
                         peer_events_->packet_storage(1 - r), peer_events_->packet_capacity_bytes(),
                         lw.attn_sconv, static_cast<float*>(rs.sconv_state.data) + attn_off,
-                        static_cast<const std::int32_t*>(rs.round_batch_lanes.data), batch_size,
+                        rs.dec_meta->batch_lanes, batch_size,
                         lane_sconv_stride, ffn_t, res_add, blk_src, blk_dst_ptr, rs.dev->stream);
                 }
             } else if (can_fuse_tp2_ar_sconv_verify) {
@@ -1609,7 +1901,7 @@ private:
                         peer_events_->packet_storage(1 - r), peer_events_->packet_capacity_bytes(),
                         lw.attn_sconv, static_cast<const float*>(rs.sconv_state.data) + attn_off,
                         static_cast<float*>(rs.sconv_verify.data) + attn_off,
-                        static_cast<const std::int32_t*>(rs.round_batch_lanes.data), batch_size,
+                        rs.dec_meta->batch_lanes, batch_size,
                         q_per_lane, lane_sconv_stride, kMtpMaxBlockSize, ffn_t, res_add, blk_src,
                         blk_dst_ptr, rs.dev->stream);
                 }
@@ -1630,7 +1922,10 @@ private:
                 Tensor mlp_t  = slice_t(rs.mlp_in, kHiddenSize);
                 float* sconv_base  = static_cast<float*>(rs.sconv_state.data);
                 float* verify_base = mtp_enabled_ ? static_cast<float*>(rs.sconv_verify.data) : nullptr;
-                const auto* batch_lanes = static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
+                const auto* batch_lanes =
+                    (mode == ForwardMode::Prefill)
+                        ? static_cast<const std::int32_t*>(rs.round_batch_lanes.data)
+                        : rs.dec_meta->batch_lanes;
 
                 if (!can_fuse_tp2_ar_sconv) {
                     if (is_block_boundary) {
@@ -1668,7 +1963,8 @@ private:
 
                 const std::int32_t prep_mode = fuse_moe_prep ? (lw.is_nvfp4 ? 1 : 2) : 0;
                 if (!has_messages) {
-                    // Zero-barrier fused Pre-MoE AttnRes + mlp_norm + Router + x_staged (1 launch at T==1!)
+                    // Fused Pre-MoE AttnRes + mlp_norm + Router + x_staged (1 launch at T==1;
+                    // T-CTA AttnRes+prep + 128-CTA 0-spin Bitonic router at T in [2..8])
                     ops::inkling2_attn_res_moe_router_fused(
                         m_srcs, cur_blocks + 1, lw.attn_res_mlp_query, lw.mlp_norm,
                         lw.router_weight, lw.router_bias, kRouteScale, kRmsNormEps, mlp_t,
@@ -1688,19 +1984,21 @@ private:
                 }
 
                 // Sparse MoE (NVFP4 layers 0..19, MXFP8 layers 20..23)
-                // At T==1 on qualified TP2 SM70, fuses w2 directly with TP2 AR + mlp_sconv + residual!
+                // At T in [1..4] on qualified TP2 SM70, fuses w2 directly with TP2 AR + mlp_sconv + residual!
                 ops::Inkling2Tp2ArSconvArgs moe_ar{};
                 const ops::Inkling2Tp2ArSconvArgs* moe_ar_ptr = nullptr;
-                Tensor& moe_dst                               = fuse_t1_moe_ar ? cur_pair[r] : moe_pair[r];
-                if (fuse_t1_moe_ar) {
-                    moe_ar.pkt_local    = rs.fused_tp2_pkt.data;
-                    moe_ar.pkt_peer     = ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data;
-                    moe_ar.sconv_weight = lw.mlp_sconv.data;
-                    moe_ar.state_pool   = sconv_base + mlp_off;
-                    moe_ar.lane_ids     = batch_lanes;
-                    moe_ar.lane_stride  = lane_sconv_stride;
-                    moe_ar.residual_add = ffn_t.data;
-                    moe_ar_ptr          = &moe_ar;
+                Tensor& moe_dst                               = fuse_moe_ar ? cur_pair[r] : moe_pair[r];
+                if (fuse_moe_ar) {
+                    moe_ar.pkt_local      = rs.fused_tp2_pkt.data;
+                    moe_ar.pkt_peer       = ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data;
+                    moe_ar.sconv_weight   = lw.mlp_sconv.data;
+                    moe_ar.state_pool     = sconv_base + mlp_off;
+                    moe_ar.verify_pool    = (mode == ForwardMode::Verify) ? (verify_base + mlp_off) : nullptr;
+                    moe_ar.lane_ids       = batch_lanes;
+                    moe_ar.lane_stride    = lane_sconv_stride;
+                    moe_ar.max_verify_len = kMtpMaxBlockSize;
+                    moe_ar.residual_add   = ffn_t.data;
+                    moe_ar_ptr            = &moe_ar;
                 }
                 if (lw.is_nvfp4) {
                     ops::inkling2_moe_nvfp4_forward(mlp_t, lw.w13_codes, lw.w13_scales, lw.w13_amax,
@@ -1720,7 +2018,7 @@ private:
             if (is_block_boundary) { ++num_blocks; }
 
             // TP2 AllReduce + mlp_sconv + fused residual add with ffn_inp -> cur (FUSED for Decode & Verify!)
-            if (fuse_t1_moe_ar) {
+            if (fuse_moe_ar) {
                 // Already fused directly into MoE w2 epilogue above!
             } else if (can_fuse_tp2_ar_sconv_decode) {
                 for (int r = 0; r < 2; ++r) {
@@ -1735,7 +2033,7 @@ private:
                         partial_src, peer_events_->packet_storage(r),
                         peer_events_->packet_storage(1 - r), peer_events_->packet_capacity_bytes(),
                         lw.mlp_sconv, static_cast<float*>(rs.sconv_state.data) + mlp_off,
-                        static_cast<const std::int32_t*>(rs.round_batch_lanes.data), batch_size,
+                        rs.dec_meta->batch_lanes, batch_size,
                         lane_sconv_stride, cur_pair[r], &ffn_t, nullptr, nullptr, rs.dev->stream);
                 }
             } else if (can_fuse_tp2_ar_sconv_verify) {
@@ -1752,7 +2050,7 @@ private:
                         peer_events_->packet_storage(1 - r), peer_events_->packet_capacity_bytes(),
                         lw.mlp_sconv, static_cast<const float*>(rs.sconv_state.data) + mlp_off,
                         static_cast<float*>(rs.sconv_verify.data) + mlp_off,
-                        static_cast<const std::int32_t*>(rs.round_batch_lanes.data), batch_size,
+                        rs.dec_meta->batch_lanes, batch_size,
                         q_per_lane, lane_sconv_stride, kMtpMaxBlockSize, cur_pair[r], &ffn_t,
                         nullptr, nullptr, rs.dev->stream);
                 }
@@ -1769,7 +2067,10 @@ private:
                     Tensor ffn_t = slice_t(rs.ffn_inp, kHiddenSize);
                     float* sconv_base  = static_cast<float*>(rs.sconv_state.data);
                     float* verify_base = mtp_enabled_ ? static_cast<float*>(rs.sconv_verify.data) : nullptr;
-                    const auto* batch_lanes = static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
+                    const auto* batch_lanes =
+                        (mode == ForwardMode::Prefill)
+                            ? static_cast<const std::int32_t*>(rs.round_batch_lanes.data)
+                            : rs.dec_meta->batch_lanes;
 
                     if (mode == ForwardMode::Prefill) {
                         float* lane_st = sconv_base + static_cast<std::size_t>(prefill_lane) * lane_sconv_stride;
@@ -1874,12 +2175,24 @@ private:
             }
         }
         if (tp_ == 2) {
-            Tensor gv(ranks_[0].round_gather_vals.data, DType::FP32, {2, num_rows});
-            Tensor gi(ranks_[0].round_gather_ids.data, DType::I32, {2, num_rows});
-            ops::allreduce_argmax(std::span<const Tensor>(vals.data(), 2),
-                                  std::span<const Tensor>(ids.data(), 2),
-                                  std::span<const Tensor>(outs.data(), 2), gv, gi,
-                                  ranks_[0].model->vocab_rows, ec_, *peer_events_);
+            if (can_packet_argmax_ &&
+                static_cast<std::size_t>(num_rows) <= ops::kInkling2ArgmaxPktMaxCols) {
+                for (int r = 0; r < 2; ++r) {
+                    auto& rs = ranks_[static_cast<std::size_t>(r)];
+                    CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                    ops::inkling2_tp2_packet_allreduce_argmax(
+                        vals[r], ids[r], rs.argmax_tp2_pkt.data,
+                        ranks_[static_cast<std::size_t>(1 - r)].argmax_tp2_pkt.data, r,
+                        rs.model->vocab_rows, outs[r], rs.dev->stream);
+                }
+            } else {
+                Tensor gv(ranks_[0].round_gather_vals.data, DType::FP32, {2, num_rows});
+                Tensor gi(ranks_[0].round_gather_ids.data, DType::I32, {2, num_rows});
+                ops::allreduce_argmax(std::span<const Tensor>(vals.data(), 2),
+                                      std::span<const Tensor>(ids.data(), 2),
+                                      std::span<const Tensor>(outs.data(), 2), gv, gi,
+                                      ranks_[0].model->vocab_rows, ec_, *peer_events_);
+            }
         }
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
     }
@@ -2037,33 +2350,54 @@ private:
         for (int i = 0; i < num_lanes; ++i) { total_count += counts[static_cast<std::size_t>(i)]; }
         if (total_count <= 0) { return; }
 
-        std::vector<std::int32_t> h_src_idx;
-        std::vector<std::int32_t> h_pos;
-        std::vector<std::int32_t> h_tok_lanes;
-        std::vector<std::int32_t> h_last_src;
-        std::vector<std::int32_t> h_last_dst;
-        h_src_idx.reserve(static_cast<std::size_t>(total_count));
-        h_pos.reserve(static_cast<std::size_t>(total_count));
-        h_tok_lanes.reserve(static_cast<std::size_t>(total_count));
-        h_last_src.reserve(static_cast<std::size_t>(num_lanes));
-        h_last_dst.reserve(static_cast<std::size_t>(num_lanes));
-
-        for (int b = 0; b < num_lanes; ++b) {
-            const std::uint32_t l   = lanes[static_cast<std::size_t>(b)];
-            const int cap_off       = cap_offsets[static_cast<std::size_t>(b)];
-            const int cnt           = counts[static_cast<std::size_t>(b)];
-            const std::uint32_t sp  = start_positions[static_cast<std::size_t>(b)];
-            if (cnt <= 0) { continue; }
-            for (int i = 0; i < cnt; ++i) {
-                h_src_idx.push_back(cap_off + i);
-                h_pos.push_back(static_cast<std::int32_t>(sp) + i);
-                h_tok_lanes.push_back(static_cast<std::int32_t>(l));
-            }
-            h_last_src.push_back(cap_off + cnt - 1);
-            h_last_dst.push_back(static_cast<std::int32_t>(l));
+        const bool use_pinned =
+            (total_count <= PinnedRoundIO::kMaxT && num_lanes <= PinnedRoundIO::kMaxB);
+        std::vector<std::int32_t> v_src_idx, v_pos, v_tok_lanes, v_last_src, v_last_dst;
+        std::int32_t* h_src_idx   = nullptr;
+        std::int32_t* h_pos       = nullptr;
+        std::int32_t* h_tok_lanes = nullptr;
+        std::int32_t* h_last_src  = nullptr;
+        std::int32_t* h_last_dst  = nullptr;
+        if (use_pinned) {
+            h_src_idx   = pinned_io_->ctx_src_idx;
+            h_pos       = pinned_io_->ctx_pos;
+            h_tok_lanes = pinned_io_->ctx_tok_lanes;
+            h_last_src  = pinned_io_->ctx_last_src;
+            h_last_dst  = pinned_io_->ctx_last_dst;
+        } else {
+            v_src_idx.resize(static_cast<std::size_t>(total_count));
+            v_pos.resize(static_cast<std::size_t>(total_count));
+            v_tok_lanes.resize(static_cast<std::size_t>(total_count));
+            v_last_src.resize(static_cast<std::size_t>(num_lanes));
+            v_last_dst.resize(static_cast<std::size_t>(num_lanes));
+            h_src_idx   = v_src_idx.data();
+            h_pos       = v_pos.data();
+            h_tok_lanes = v_tok_lanes.data();
+            h_last_src  = v_last_src.data();
+            h_last_dst  = v_last_dst.data();
         }
 
-        const int active_lanes = static_cast<int>(h_last_src.size());
+        int n_tok        = 0;
+        int active_lanes = 0;
+        for (int b = 0; b < num_lanes; ++b) {
+            const std::uint32_t l  = lanes[static_cast<std::size_t>(b)];
+            const int cap_off      = cap_offsets[static_cast<std::size_t>(b)];
+            const int cnt          = counts[static_cast<std::size_t>(b)];
+            const std::uint32_t sp = start_positions[static_cast<std::size_t>(b)];
+            if (cnt <= 0) { continue; }
+            for (int i = 0; i < cnt; ++i) {
+                h_src_idx[n_tok]   = cap_off + i;
+                h_pos[n_tok]       = static_cast<std::int32_t>(sp) + i;
+                h_tok_lanes[n_tok] = static_cast<std::int32_t>(l);
+                ++n_tok;
+            }
+            h_last_src[active_lanes] = cap_off + cnt - 1;
+            h_last_dst[active_lanes] = static_cast<std::int32_t>(l);
+            ++active_lanes;
+        }
+
+        const std::size_t tok_bytes = static_cast<std::size_t>(n_tok) * sizeof(std::int32_t);
+        const std::size_t act_bytes = static_cast<std::size_t>(active_lanes) * sizeof(std::int32_t);
         for (int r = 0; r < tp_; ++r) {
             auto& rs       = ranks_[static_cast<std::size_t>(r)];
             cudaStream_t s = rs.dev->stream;
@@ -2079,20 +2413,15 @@ private:
                 }
             }
 
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_src_idx.data, h_src_idx.data(),
-                                       h_src_idx.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_src_idx.data, h_src_idx, tok_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos.data(),
-                                       h_pos.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos, tok_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_tok_lanes.data(),
-                                       h_tok_lanes.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_tok_lanes, tok_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_last_src.data, h_last_src.data(),
-                                       h_last_src.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_last_src.data, h_last_src, act_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_last_dst.data, h_last_dst.data(),
-                                       h_last_dst.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_last_dst.data, h_last_dst, act_bytes,
                                        cudaMemcpyHostToDevice, s));
 
             const std::size_t ctx_h_bytes =
@@ -2138,7 +2467,9 @@ private:
 
     // ---- DSpark Draft Block (3-layer non-causal MTP + D folded Markov steps) ----
     // Fully CUDA-Graph-capturable per batch size B!
-    void run_dspark_draft_body(int B) {
+    // When `use_resolve_meta` is true (B == 1, lane 0 fused resolve+draft), reads metadata from
+    // `rs.res_draft_meta` and uses `rs.mtp_f_rnn` directly (zero extra H2D/D2D copies!).
+    void run_dspark_draft_body(int B, bool use_resolve_meta = false) {
         const int D     = static_cast<int>(draft_tokens_);
         const int blk   = D + 1; // block_size = 1 anchor + D drafts (e.g. 8)
         const int blk_T = B * blk;
@@ -2162,13 +2493,19 @@ private:
             (tp_ == 2 && peer_events_.has_value() && peer_events_->packet_storage(0) != nullptr &&
              attn_pair[0].bytes() <= peer_events_->packet_capacity_bytes() &&
              (attn_pair[0].bytes() % 16 == 0));
+        // Unfused 32tpr GEMM + TP2 packet AR+residual is ~2.1us/call faster than 256t fused MTP linear
+        // (6 calls/round -> -13..18 us/rnd) while keeping the public op & unit test intact.
+        constexpr bool fuse_mtp_linear_tp2_ar_res = false;
 
         // 1. Anchor embedding + AllReduce + embed_norm -> build block [anchor, mask, ..., mask]
         for (int r = 0; r < tp_; ++r) {
             auto& rs       = ranks_[static_cast<std::size_t>(r)];
             cudaStream_t s = rs.dev->stream;
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
-            Tensor aids(rs.round_anchor_ids.data, DType::I32, {B});
+            void* anchor_ptr = use_resolve_meta
+                                   ? static_cast<void*>(&rs.res_draft_meta->draft_anchor)
+                                   : rs.round_anchor_ids.data;
+            Tensor aids(anchor_ptr, DType::I32, {B});
             ops::inkling2_embed_gather_shard(aids, rs.model->embed, rs.model->vocab_off,
                                              rs.model->vocab_rows, anchor_pair[r], s);
         }
@@ -2201,22 +2538,43 @@ private:
                 Tensor aval_t(rs.mtp_attn_val.data, DType::BF16,
                               {rs.model->num_q_heads * kHeadDim, blk_T});
 
+                const auto* blk_pos_ptr =
+                    use_resolve_meta ? rs.res_draft_meta->draft_blk_pos
+                                     : static_cast<const std::int32_t*>(rs.round_positions.data);
+                const auto* batch_lane_ptr =
+                    use_resolve_meta ? &rs.res_draft_meta->draft_lane
+                                     : static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
+                const auto* ctx_len_ptr =
+                    use_resolve_meta ? &rs.res_draft_meta->draft_ctx_len
+                                     : static_cast<const std::int32_t*>(rs.round_ctx_lens.data);
+
                 ops::inkling2_rmsnorm(h_t, &ml.input_norm, norm_t, kRmsNormEps, s);
                 ops::inkling2_bf16_linear(norm_t, ml.qkv, qkv_t, s);
                 ops::inkling2_mtp_block_qkv_rope(
-                    qkv_t, ml.q_norm, ml.k_norm,
-                    static_cast<const std::int32_t*>(rs.round_positions.data), blk_T,
-                    rs.model->num_q_heads, rs.model->num_kv_heads, kMtpRopeTheta, kRmsNormEps, q_t,
-                    kb_t, vb_t, s);
+                    qkv_t, ml.q_norm, ml.k_norm, blk_pos_ptr, blk_T, rs.model->num_q_heads,
+                    rs.model->num_kv_heads, kMtpRopeTheta, kRmsNormEps, q_t, kb_t, vb_t, s);
                 ops::inkling2_mtp_block_attention(
-                    q_t, kb_t, vb_t, make_mtp_kv_target(rs, li),
-                    static_cast<const std::int32_t*>(rs.round_batch_lanes.data),
-                    static_cast<const std::int32_t*>(rs.round_ctx_lens.data), B, blk,
-                    rs.model->num_q_heads, rs.model->num_kv_heads, kSwaWindow, aval_t, s,
+                    q_t, kb_t, vb_t, make_mtp_kv_target(rs, li), batch_lane_ptr, ctx_len_ptr, B,
+                    blk, rs.model->num_q_heads, rs.model->num_kv_heads, kSwaWindow, aval_t, s,
                     static_cast<float*>(rs.split_scratch.data), 16, rs.attn_split_done);
-                ops::inkling2_bf16_linear(aval_t, ml.o_proj, attn_pair[r], s);
+                if (!fuse_mtp_linear_tp2_ar_res) {
+                    ops::inkling2_bf16_linear(aval_t, ml.o_proj, attn_pair[r], s);
+                }
             }
-            if (can_fuse_mtp_tp2_ar_res) {
+            if (fuse_mtp_linear_tp2_ar_res) {
+                for (int r = 0; r < 2; ++r) {
+                    auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                    const auto& ml = rs.model->mtp.layers[static_cast<std::size_t>(li)];
+                    CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                    Tensor aval_t(rs.mtp_attn_val.data, DType::BF16,
+                                  {rs.model->num_q_heads * kHeadDim, blk_T});
+                    Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+                    ops::inkling2_bf16_linear_tp2_ar_residual_small_t(
+                        aval_t, ml.o_proj, rs.fused_tp2_pkt.data,
+                        ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data, h_t,
+                        rs.dev->stream);
+                }
+            } else if (can_fuse_mtp_tp2_ar_res) {
                 for (int r = 0; r < 2; ++r) {
                     auto& rs = ranks_[static_cast<std::size_t>(r)];
                     CUDA_CHECK(cudaSetDevice(rs.dev->device));
@@ -2241,13 +2599,29 @@ private:
                 Tensor gu_t(rs.mtp_gate_up.data, DType::BF16, {(2 * kMtpInterSize) / tp_, blk_T});
                 Tensor act_t(rs.mtp_mlp_act.data, DType::BF16, {kMtpInterSize / tp_, blk_T});
 
-                if (!can_fuse_mtp_tp2_ar_res) { ops::residual_add(attn_pair[r], h_t, s); }
+                if (!fuse_mtp_linear_tp2_ar_res && !can_fuse_mtp_tp2_ar_res) {
+                    ops::residual_add(attn_pair[r], h_t, s);
+                }
                 ops::inkling2_rmsnorm(h_t, &ml.post_attention_norm, norm_t, kRmsNormEps, s);
                 ops::inkling2_bf16_linear(norm_t, ml.gate_up, gu_t, s);
                 ops::inkling2_silu_mul_packed(gu_t, act_t, s);
-                ops::inkling2_bf16_linear(act_t, ml.down_proj, mlp_pair[r], s);
+                if (!fuse_mtp_linear_tp2_ar_res) {
+                    ops::inkling2_bf16_linear(act_t, ml.down_proj, mlp_pair[r], s);
+                }
             }
-            if (can_fuse_mtp_tp2_ar_res) {
+            if (fuse_mtp_linear_tp2_ar_res) {
+                for (int r = 0; r < 2; ++r) {
+                    auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                    const auto& ml = rs.model->mtp.layers[static_cast<std::size_t>(li)];
+                    CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                    Tensor act_t(rs.mtp_mlp_act.data, DType::BF16, {kMtpInterSize / tp_, blk_T});
+                    Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+                    ops::inkling2_bf16_linear_tp2_ar_residual_small_t(
+                        act_t, ml.down_proj, rs.fused_tp2_pkt.data,
+                        ranks_[static_cast<std::size_t>(1 - r)].fused_tp2_pkt.data, h_t,
+                        rs.dev->stream);
+                }
+            } else if (can_fuse_mtp_tp2_ar_res) {
                 for (int r = 0; r < 2; ++r) {
                     auto& rs = ranks_[static_cast<std::size_t>(r)];
                     CUDA_CHECK(cudaSetDevice(rs.dev->device));
@@ -2299,13 +2673,19 @@ private:
                              DType::BF16, {kMtpMarkovRank, B});
                 Tensor st_out(st_base + static_cast<std::size_t>((step + 1) & 1) * rnn_slot_bytes,
                               DType::BF16, {kMtpMarkovRank, B});
-                Tensor prev_t((step == 0) ? rs.round_anchor_ids.data
-                                          : static_cast<void*>(
-                                                static_cast<std::int32_t*>(rs.round_draft_out.data) +
-                                                static_cast<std::size_t>(step - 1) * B),
+                void* step0_anchor = use_resolve_meta
+                                         ? static_cast<void*>(&rs.res_draft_meta->draft_anchor)
+                                         : rs.round_anchor_ids.data;
+                std::int32_t* draft_out_base =
+                    use_resolve_meta ? (rs.dec_meta->token_ids + 1)
+                                     : static_cast<std::int32_t*>(rs.round_draft_out.data);
+                Tensor prev_t((step == 0) ? step0_anchor
+                                          : static_cast<void*>(draft_out_base +
+                                                               static_cast<std::size_t>(step - 1) * B),
                               DType::I32, {B});
                 Tensor h_blk(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
-                Tensor frnn_b(rs.cur.data, DType::BF16, {kHiddenSize, B});
+                Tensor frnn_b(use_resolve_meta ? rs.mtp_f_rnn.data : rs.cur.data, DType::BF16,
+                              {kHiddenSize, B});
                 Tensor lat_t(rs.mtp_rnn_latent.data, DType::BF16, {kMtpMarkovRank, B});
 
                 ops::inkling2_mtp_markov_rnn_step(
@@ -2319,9 +2699,8 @@ private:
 
                 vals[r] = Tensor(rs.round_local_max_val.data, DType::FP32, {1, B});
                 ids[r]  = Tensor(rs.round_local_max_id.data, DType::I32, {1, B});
-                outs[r] = Tensor(static_cast<std::int32_t*>(rs.round_draft_out.data) +
-                                     static_cast<std::size_t>(step) * B,
-                                 DType::I32, {B});
+                outs[r] = Tensor(draft_out_base + static_cast<std::size_t>(step) * B, DType::I32,
+                                 {B});
 
                 ops::inkling2_markov_logits_argmax_strided(base_all, lat_t, rs.mtp_fold_w,
                                                            rs.mtp_fold_b, rs.model->valid_rows,
@@ -2333,15 +2712,80 @@ private:
                 }
             }
             if (tp_ == 2) {
-                Tensor gv(ranks_[0].round_gather_vals.data, DType::FP32, {2, B});
-                Tensor gi(ranks_[0].round_gather_ids.data, DType::I32, {2, B});
-                ops::allreduce_argmax(std::span<const Tensor>(vals.data(), 2),
-                                      std::span<const Tensor>(ids.data(), 2),
-                                      std::span<const Tensor>(outs.data(), 2), gv, gi,
-                                      ranks_[0].model->vocab_rows, ec_, *peer_events_);
+                if (can_packet_argmax_ &&
+                    static_cast<std::size_t>(B) <= ops::kInkling2ArgmaxPktMaxCols) {
+                    for (int r = 0; r < 2; ++r) {
+                        auto& rs = ranks_[static_cast<std::size_t>(r)];
+                        CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                        ops::inkling2_tp2_packet_allreduce_argmax(
+                            vals[r], ids[r], rs.argmax_tp2_pkt.data,
+                            ranks_[static_cast<std::size_t>(1 - r)].argmax_tp2_pkt.data, r,
+                            rs.model->vocab_rows, outs[r], rs.dev->stream);
+                    }
+                } else {
+                    Tensor gv(ranks_[0].round_gather_vals.data, DType::FP32, {2, B});
+                    Tensor gi(ranks_[0].round_gather_ids.data, DType::I32, {2, B});
+                    ops::allreduce_argmax(std::span<const Tensor>(vals.data(), 2),
+                                          std::span<const Tensor>(ids.data(), 2),
+                                          std::span<const Tensor>(outs.data(), 2), gv, gi,
+                                          ranks_[0].model->vocab_rows, ec_, *peer_events_);
+                }
             }
         }
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+    }
+
+    // ---- Fused B == 1 lane-0 Resolve + DSpark Draft Body (Graph-captured per accepted count `acc`) ----
+    void run_resolve_and_draft_b1_body(int acc) {
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            auto* m = rs.res_draft_meta;
+
+            // 1. Commit SConv verify state for lane 0
+            ops::inkling2_sconv_commit_verify(
+                static_cast<float*>(rs.sconv_state.data),
+                static_cast<const float*>(rs.sconv_verify.data),
+                plan_.seq_regions.lane_sconv_floats, kMtpMaxBlockSize, &m->commit_lane,
+                &m->commit_acc, 1, s);
+
+            // 2. Append `acc` accepted target captures to MTP context KV cache + update mtp_f_rnn[0]
+            const std::size_t ctx_h_bytes = static_cast<std::size_t>(acc) * kHiddenSize * 2;
+            const std::int32_t kv2_dim    = 2 * rs.model->num_kv_heads * kHeadDim;
+            const std::size_t kv_ctx_bytes =
+                static_cast<std::size_t>(acc) * static_cast<std::size_t>(kv2_dim) * 2;
+            auto* ctx_h_base  = static_cast<std::byte*>(rs.mtp_ctx_h.data);
+            auto* kv_ctx_base = static_cast<std::byte*>(rs.mtp_kv_ctx.data);
+
+            Tensor ctx_h0(ctx_h_base + 0 * ctx_h_bytes, DType::BF16, {kHiddenSize, acc});
+            Tensor ctx_h1(ctx_h_base + 1 * ctx_h_bytes, DType::BF16, {kHiddenSize, acc});
+            Tensor ctx_h2(ctx_h_base + 2 * ctx_h_bytes, DType::BF16, {kHiddenSize, acc});
+            Tensor kv_ctx0(kv_ctx_base + 0 * kv_ctx_bytes, DType::BF16, {kv2_dim, acc});
+            Tensor kv_ctx1(kv_ctx_base + 1 * kv_ctx_bytes, DType::BF16, {kv2_dim, acc});
+            Tensor kv_ctx2(kv_ctx_base + 2 * kv_ctx_bytes, DType::BF16, {kv2_dim, acc});
+
+            const auto& ml0 = rs.model->mtp.layers[0];
+            const auto& ml1 = rs.model->mtp.layers[1];
+            const auto& ml2 = rs.model->mtp.layers[2];
+
+            ops::inkling2_mtp_mix_rmsnorm_batch3_and_frnn(
+                rs.mtp_target_caps, m->ctx_src_idx, acc, &m->ctx_last_src, &m->ctx_last_dst, 1,
+                rs.model->mtp.fuse_weight, ml0.dflare_norm, ml1.dflare_norm, ml2.dflare_norm,
+                rs.model->mtp.markov_dflare_norm, kRmsNormEps, ctx_h0, ctx_h1, ctx_h2,
+                rs.mtp_f_rnn, s);
+            ops::inkling2_bf16_linear_triple(ctx_h0, ml0.kv_ctx, kv_ctx0,
+                                             ctx_h1, ml1.kv_ctx, kv_ctx1,
+                                             ctx_h2, ml2.kv_ctx, kv_ctx2, s);
+            ops::inkling2_mtp_ctx_kv_write_3(
+                kv_ctx0, ml0.k_norm_ctx, make_mtp_kv_target(rs, 0),
+                kv_ctx1, ml1.k_norm_ctx, make_mtp_kv_target(rs, 1),
+                kv_ctx2, ml2.k_norm_ctx, make_mtp_kv_target(rs, 2),
+                m->ctx_pos, m->ctx_tok_lanes, acc, rs.model->num_kv_heads, kMtpRopeTheta,
+                kRmsNormEps, s);
+        }
+        // 3. Draft next block directly inside the same captured split graph!
+        run_dspark_draft_body(1, /*use_resolve_meta=*/true);
     }
 
     void run_dspark_draft_batch(std::span<const std::uint32_t> lanes) {
@@ -2349,39 +2793,36 @@ private:
         const int D   = static_cast<int>(draft_tokens_);
         const int blk = D + 1;
 
-        std::vector<std::int32_t> h_anchors(static_cast<std::size_t>(B));
-        std::vector<std::int32_t> h_lanes(static_cast<std::size_t>(B));
-        std::vector<std::int32_t> h_ctx_lens(static_cast<std::size_t>(B));
-        std::vector<std::int32_t> h_blk_pos(static_cast<std::size_t>(B * blk));
+        auto* h_anchors  = pinned_io_->draft_anchors;
+        auto* h_lanes    = pinned_io_->draft_lanes;
+        auto* h_ctx_lens = pinned_io_->draft_ctx_lens;
+        auto* h_blk_pos  = pinned_io_->draft_blk_pos;
 
         for (int b = 0; b < B; ++b) {
             const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
             const auto& st        = lanes_[l];
-            h_anchors[static_cast<std::size_t>(b)]  = st.last_token;
-            h_lanes[static_cast<std::size_t>(b)]    = static_cast<std::int32_t>(l);
-            h_ctx_lens[static_cast<std::size_t>(b)] = static_cast<std::int32_t>(st.seq_len);
+            h_anchors[b]          = st.last_token;
+            h_lanes[b]            = static_cast<std::int32_t>(l);
+            h_ctx_lens[b]         = static_cast<std::int32_t>(st.seq_len);
             for (int s = 0; s < blk; ++s) {
-                h_blk_pos[static_cast<std::size_t>(b * blk + s)] =
-                    static_cast<std::int32_t>(st.seq_len) + s;
+                h_blk_pos[b * blk + s] = static_cast<std::int32_t>(st.seq_len) + s;
             }
         }
 
+        const std::size_t b_bytes   = static_cast<std::size_t>(B) * sizeof(std::int32_t);
+        const std::size_t blk_bytes = static_cast<std::size_t>(B * blk) * sizeof(std::int32_t);
         // Stage inputs + compact f_rnn[b] -> cur[b] on every rank
         for (int r = 0; r < tp_; ++r) {
             auto& rs       = ranks_[static_cast<std::size_t>(r)];
             cudaStream_t s = rs.dev->stream;
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_anchor_ids.data, h_anchors.data(),
-                                       h_anchors.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_anchor_ids.data, h_anchors, b_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_lanes.data(),
-                                       h_lanes.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_batch_lanes.data, h_lanes, b_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_ctx_lens.data, h_ctx_lens.data(),
-                                       h_ctx_lens.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_ctx_lens.data, h_ctx_lens, b_bytes,
                                        cudaMemcpyHostToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_blk_pos.data(),
-                                       h_blk_pos.size() * sizeof(std::int32_t),
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_blk_pos, blk_bytes,
                                        cudaMemcpyHostToDevice, s));
             for (int b = 0; b < B; ++b) {
                 const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
@@ -2395,47 +2836,110 @@ private:
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
         run_graph_or_eager(draft_graphs_[static_cast<std::size_t>(B - 1)],
-                           [&] { run_dspark_draft_body(B); });
+                           [&] { run_dspark_draft_body(B, /*use_resolve_meta=*/false); },
+                           /*allow_split=*/true);
 
-        // Copy D * B drafted token IDs back to host
-        std::vector<std::int32_t> h_drafts(static_cast<std::size_t>(D * B));
-        CUDA_CHECK(cudaMemcpyAsync(h_drafts.data(), ranks_[0].round_draft_out.data,
-                                   h_drafts.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                                   ranks_[0].dev->stream));
+        // Copy D * B drafted token IDs back to pinned host buffer
+        auto* h_drafts = pinned_io_->draft_out;
+        CUDA_CHECK(cudaMemcpyAsync(h_drafts, ranks_[0].round_draft_out.data,
+                                   static_cast<std::size_t>(D * B) * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
         ranks_[0].dev->synchronize();
         if (!use_cuda_graph_ && tp_ == 2) { ranks_[1].dev->synchronize(); }
 
         for (int b = 0; b < B; ++b) {
             auto& st = lanes_[lanes[static_cast<std::size_t>(b)]];
             for (int step = 0; step < D; ++step) {
-                st.draft_tokens[static_cast<std::size_t>(step)] =
-                    h_drafts[static_cast<std::size_t>(step * B + b)];
+                st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step * B + b];
             }
         }
     }
 
-    // ---- CUDA Graph Capture / Replay Helper (handles both TP1 & TP2 single-graph capture!) ----
-    void run_graph_or_eager(GraphSlot& slot, const std::function<void()>& body) {
+    // ---- CUDA Graph Capture / Replay Helper ----
+    // When `allow_split && can_split_tp2_graph_`, captures GPU0 and GPU1 into TWO completely
+    // independent single-device CUDA Graphs (zero cross-GPU cudaEvents; all collectives use
+    // two-epoch P2P packet mailboxes), eliminating multi-GPU cudaGraphLaunch serialization skew!
+    void run_graph_or_eager(GraphSlot& slot, const std::function<void()>& body,
+                            bool allow_split = false) {
         if (!use_cuda_graph_) {
             body();
             return;
         }
+        const bool use_split = allow_split && can_split_tp2_graph_;
         if (!slot.captured) {
-            // Synchronize all ranks before capture
             for (int r = 0; r < tp_; ++r) { ranks_[static_cast<std::size_t>(r)].dev->synchronize(); }
-            CUDA_CHECK(cudaSetDevice(ranks_[0].dev->device));
-            if (tp_ == 2) {
-                DecodeGraphPeerCapture peer{.bridge = &*peer_bridge_,
-                                            .stream = ranks_[1].dev->stream};
-                slot.def.capture(ranks_[0].dev->stream, body,
-                                 std::span<const DecodeGraphPeerCapture>(&peer, 1));
+            if (use_split) {
+                bool capturing[2] = {false, false};
+                try {
+                    for (int r = 0; r < 2; ++r) {
+                        auto& sg  = slot.split[static_cast<std::size_t>(r)];
+                        sg.reset();
+                        sg.device = ranks_[static_cast<std::size_t>(r)].dev->device;
+                        CUDA_CHECK(cudaSetDevice(sg.device));
+                        CUDA_CHECK(cudaStreamBeginCapture(ranks_[static_cast<std::size_t>(r)].dev->stream,
+                                                          cudaStreamCaptureModeThreadLocal));
+                        capturing[r] = true;
+                    }
+                    body();
+                    for (int r = 0; r < 2; ++r) {
+                        auto& sg = slot.split[static_cast<std::size_t>(r)];
+                        CUDA_CHECK(cudaSetDevice(sg.device));
+                        CUDA_CHECK(cudaStreamEndCapture(ranks_[static_cast<std::size_t>(r)].dev->stream,
+                                                        &sg.graph));
+                        capturing[r] = false;
+                    }
+                } catch (...) {
+                    for (int r = 0; r < 2; ++r) {
+                        if (capturing[r]) {
+                            (void)cudaSetDevice(ranks_[static_cast<std::size_t>(r)].dev->device);
+                            cudaGraph_t tmp = nullptr;
+                            (void)cudaStreamEndCapture(ranks_[static_cast<std::size_t>(r)].dev->stream,
+                                                       &tmp);
+                            if (tmp != nullptr) { (void)cudaGraphDestroy(tmp); }
+                        }
+                        slot.split[static_cast<std::size_t>(r)].reset();
+                    }
+                    (void)cudaSetDevice(ec_.primary().device);
+                    throw;
+                }
+                std::size_t total_nodes = 0;
+                for (int r = 0; r < 2; ++r) {
+                    auto& sg = slot.split[static_cast<std::size_t>(r)];
+                    CUDA_CHECK(cudaSetDevice(sg.device));
+                    std::size_t n = 0;
+                    CUDA_CHECK(cudaGraphGetNodes(sg.graph, nullptr, &n));
+                    total_nodes += n;
+                    CUDA_CHECK(cudaGraphInstantiate(&sg.exec, sg.graph, 0));
+                    CUDA_CHECK(cudaGraphUpload(sg.exec, ranks_[static_cast<std::size_t>(r)].dev->stream));
+                }
+                for (int r = 0; r < 2; ++r) { ranks_[static_cast<std::size_t>(r)].dev->synchronize(); }
+                last_graph_nodes_ = total_nodes;
+                slot.is_split     = true;
+                slot.captured     = true;
             } else {
-                slot.def.capture(ranks_[0].dev->stream, body);
+                CUDA_CHECK(cudaSetDevice(ranks_[0].dev->device));
+                if (tp_ == 2) {
+                    DecodeGraphPeerCapture peer{.bridge = &*peer_bridge_,
+                                                .stream = ranks_[1].dev->stream};
+                    slot.def.capture(ranks_[0].dev->stream, body,
+                                     std::span<const DecodeGraphPeerCapture>(&peer, 1));
+                } else {
+                    slot.def.capture(ranks_[0].dev->stream, body);
+                }
+                slot.exec.instantiate(slot.def);
+                slot.exec.upload(ranks_[0].dev->stream);
+                last_graph_nodes_ = slot.def.node_count();
+                slot.is_split     = false;
+                slot.captured     = true;
             }
-            slot.exec.instantiate(slot.def);
-            slot.exec.upload(ranks_[0].dev->stream);
-            last_graph_nodes_ = slot.def.node_count();
-            slot.captured     = true;
+        }
+        if (slot.is_split) {
+            // Launch GPU1 then GPU0 (leaves primary GPU0 selected for immediate D2H/sync).
+            CUDA_CHECK(cudaSetDevice(ranks_[1].dev->device));
+            CUDA_CHECK(cudaGraphLaunch(slot.split[1].exec, ranks_[1].dev->stream));
+            CUDA_CHECK(cudaSetDevice(ranks_[0].dev->device));
+            CUDA_CHECK(cudaGraphLaunch(slot.split[0].exec, ranks_[0].dev->stream));
+            return;
         }
         CUDA_CHECK(cudaSetDevice(ranks_[0].dev->device));
         if (tp_ == 2) {
@@ -2445,24 +2949,33 @@ private:
     }
 
     void run_decode_greedy_maybe_graph(int B) {
-        run_graph_or_eager(decode_graphs_[static_cast<std::size_t>(B - 1)], [&] {
-            run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
-            run_unembed_greedy(B, 0);
-        });
+        run_graph_or_eager(
+            decode_graphs_[static_cast<std::size_t>(B - 1)],
+            [&] {
+                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
+                run_unembed_greedy(B, 0);
+            },
+            /*allow_split=*/true);
     }
 
     void run_decode_logits_maybe_graph(int B) {
-        run_graph_or_eager(decode_logits_graphs_[static_cast<std::size_t>(B - 1)], [&] {
-            run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
-            run_unembed_bf16_gather(B, 0);
-        });
+        run_graph_or_eager(
+            decode_logits_graphs_[static_cast<std::size_t>(B - 1)],
+            [&] {
+                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
+                run_unembed_bf16_gather(B, 0);
+            },
+            /*allow_split=*/false);
     }
 
     void run_verify_step_maybe_graph(int B, int V) {
-        run_graph_or_eager(verify_graphs_[static_cast<std::size_t>(B - 1)], [&] {
-            run_forward_body(ForwardMode::Verify, B, V, 0, 0, true);
-            run_unembed_greedy(B * V, 0);
-        });
+        run_graph_or_eager(
+            verify_graphs_[static_cast<std::size_t>(B - 1)],
+            [&] {
+                run_forward_body(ForwardMode::Verify, B, V, 0, 0, true);
+                run_unembed_greedy(B * V, 0);
+            },
+            /*allow_split=*/true);
     }
 
     // ---- Chunked Prefill Step ----
@@ -2552,8 +3065,41 @@ private:
     bool mtp_enabled_                 = false;
     std::uint32_t draft_tokens_       = 0;
     bool use_cuda_graph_              = true;
-    bool can_fuse_t1_oproj_ar_sconv_  = false;
-    bool can_fuse_t1_moe_ar_sconv_    = false;
+    struct PinnedRoundIO {
+        static constexpr int kMaxB = static_cast<int>(kMaximumConcurrency);
+        static constexpr int kMaxT = kMaxB * kMtpMaxBlockSize;
+        // Phase 1: decode_step (Verify or Decode)
+        std::int32_t dec_ids[kMaxT];
+        std::int32_t dec_pos[kMaxT];
+        std::int32_t dec_tok_lanes[kMaxT];
+        std::int32_t dec_batch_lanes[kMaxB];
+        std::int32_t dec_out[kMaxT];
+        // Phase 2: resolve_pending_batch (sconv_commit + append_mtp_ctx)
+        std::int32_t commit_lanes[kMaxB];
+        std::int32_t commit_acc[kMaxB];
+        std::int32_t ctx_src_idx[kMaxT];
+        std::int32_t ctx_pos[kMaxT];
+        std::int32_t ctx_tok_lanes[kMaxT];
+        std::int32_t ctx_last_src[kMaxB];
+        std::int32_t ctx_last_dst[kMaxB];
+        // Phase 3: run_dspark_draft_batch
+        std::int32_t draft_anchors[kMaxB];
+        std::int32_t draft_lanes[kMaxB];
+        std::int32_t draft_ctx_lens[kMaxB];
+        std::int32_t draft_blk_pos[kMaxT];
+        std::int32_t draft_out[kMaxT];
+        // Coalesced single-H2D metadata packets (1 copy/rank instead of 4..11)
+        DecodeMetaPacket dec_meta;
+        ResolveDraftMetaPacket res_draft_meta;
+    };
+
+    bool can_fuse_t1_oproj_ar_sconv_      = false;
+    bool can_fuse_small_t_oproj_ar_sconv_ = false;
+    bool can_fuse_t1_moe_ar_sconv_        = false;
+    bool can_fuse_small_t_moe_ar_sconv_   = false;
+    bool can_packet_argmax_               = false;
+    bool can_split_tp2_graph_             = false;
+    PinnedRoundIO* pinned_io_             = nullptr;
 
     std::optional<ops::PeerEvents> peer_events_;
     std::optional<DecodeGraphPeerBridge> peer_bridge_;
@@ -2564,6 +3110,7 @@ private:
     std::array<GraphSlot, kMaximumConcurrency> decode_logits_graphs_{};
     std::array<GraphSlot, kMaximumConcurrency> verify_graphs_{};
     std::array<GraphSlot, kMaximumConcurrency> draft_graphs_{};
+    std::array<GraphSlot, kMtpMaxBlockSize> resolve_draft_graphs_{};
     std::size_t last_graph_nodes_ = 0;
 
     std::vector<std::uint32_t> pending_lanes_;

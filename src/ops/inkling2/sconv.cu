@@ -783,6 +783,58 @@ __global__ void tp2_packet_allreduce_residual_kernel(
     if (threadIdx.x == 0) { epochs[blockIdx.x] = epoch ^ 1U; }
 }
 
+__device__ __forceinline__ void pkt_store_u4(uint4* dst, uint4 v) {
+    asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint4 pkt_load_u4(const uint4* src) {
+    uint4 v;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(src)
+                 : "memory");
+    return v;
+}
+
+__global__ void tp2_packet_allreduce_argmax_kernel(
+    const float* __restrict__ local_vals, const std::int32_t* __restrict__ local_ids,
+    uint4* __restrict__ pkt_local, uint4* __restrict__ pkt_peer,
+    unsigned* __restrict__ epoch_ptr, int rank, int columns, int shard_rows,
+    std::int32_t* __restrict__ output_ids) {
+    const int t          = threadIdx.x; // 0..63
+    const unsigned epoch = epoch_ptr[0] & 1U;
+    if (t < columns) {
+        const float lval = local_vals[t];
+        const int lid    = local_ids[t];
+        const uint4 pkt  = make_uint4(__float_as_uint(lval), static_cast<unsigned>(lid),
+                                      0x5A5A5A5Au, 0x5A5A5A5Au);
+        const uint4 emp  = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        const int off    = static_cast<int>(epoch) * 64 + t;
+        pkt_store_u4(pkt_peer + off, pkt);
+
+        uint4 recv;
+        while (true) {
+            recv = pkt_load_u4(pkt_local + off);
+            if (recv.y != 0xFFFFFFFFu && recv.z == 0x5A5A5A5Au && recv.w == 0x5A5A5A5Au) {
+                break;
+            }
+        }
+        pkt_store_u4(pkt_local + off, emp);
+
+        const float pval = __uint_as_float(recv.x);
+        const int pid    = static_cast<int>(recv.y);
+        const float a    = (rank == 0) ? lval : pval;
+        const int ia     = (rank == 0) ? lid : pid;
+        const float b    = (rank == 0) ? pval : lval;
+        const int ib     = ((rank == 0) ? pid : lid) + shard_rows;
+        output_ids[t]    = (b > a || (b == a && ib < ia)) ? ib : ia;
+    }
+    __syncthreads();
+    if (t == 0) { epoch_ptr[0] = epoch ^ 1U; }
+}
+
 // ============================================================================
 // 4. Verify Commit
 // ============================================================================
@@ -1087,6 +1139,25 @@ void inkling2_tp2_packet_allreduce_residual(
         static_cast<const Bf16x8Pack*>(partial_in.data),
         static_cast<Bf16x8Pack*>(local_storage), static_cast<Bf16x8Pack*>(peer_storage),
         epochs, packs, epoch_packs, static_cast<Bf16x8Pack*>(residual_inout.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void inkling2_tp2_packet_allreduce_argmax(const Tensor& local_vals, const Tensor& local_ids,
+                                          void* argmax_pkt_local, void* argmax_pkt_peer,
+                                          int rank, std::int32_t shard_rows,
+                                          Tensor& output_ids, cudaStream_t stream) {
+    const int columns = output_ids.ne[0];
+    if (columns <= 0 || columns > static_cast<int>(kInkling2ArgmaxPktMaxCols)) {
+        throw std::invalid_argument(
+            "inkling2_tp2_packet_allreduce_argmax: columns must be in [1, 64]");
+    }
+    auto* epoch_ptr = reinterpret_cast<unsigned*>(
+        static_cast<std::uint8_t*>(argmax_pkt_local) + kInkling2ArgmaxPktPayloadBytes);
+    tp2_packet_allreduce_argmax_kernel<<<1, 64, 0, stream>>>(
+        static_cast<const float*>(local_vals.data),
+        static_cast<const std::int32_t*>(local_ids.data),
+        static_cast<uint4*>(argmax_pkt_local), static_cast<uint4*>(argmax_pkt_peer), epoch_ptr,
+        rank, columns, shard_rows, static_cast<std::int32_t*>(output_ids.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
