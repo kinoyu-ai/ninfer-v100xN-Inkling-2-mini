@@ -10,6 +10,7 @@ struct StartupFeatures {
     bool volta_fast_decode         = false;
     SpeculativeBackend speculative = SpeculativeBackend::None;
     ProposalHead proposal_head     = ProposalHead::Full;
+    OutputHeadStorage output_head  = OutputHeadStorage::Native;
 
     bool operator==(const StartupFeatures&) const = default;
 
@@ -33,6 +34,7 @@ struct StartupFeatures {
         .volta_fast_decode = options.volta_fast_decode,
         .speculative   = options.speculative.backend,
         .proposal_head = options.speculative.proposal_head,
+        .output_head   = options.output_head,
     };
 }
 

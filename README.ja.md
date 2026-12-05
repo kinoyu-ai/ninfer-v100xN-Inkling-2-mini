@@ -4,7 +4,7 @@
 
 ## フォーク追加機能: ネイティブ・ロスレス Inkling-2-Mini (`inkling2-mini/nvfp4-mxfp8`)
 
-[`tuxKOH/ninfer-v100xN`](https://github.com/tuxKOH/ninfer-v100xN) をベースとする本フォークは、**Codex** と **Antigravity (Agy)** を用いて開発・最適化しました。[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)（論理 48 ループ層、Layer 0–19 NVFP4 + Layer 20–23 MXFP8 + BF16 dense/KV + BF16 DSpark 投機的ドラフター、再量子化なし）に対するネイティブ・ロスレス対応と Volta `sm_70` 最適化を追加しています。
+[`tuxKOH/ninfer-v100xN`](https://github.com/tuxKOH/ninfer-v100xN) をベースとする本フォークは、**Codex** と **Antigravity (Agy)** を用いて開発・最適化しました。[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)（論理 48 ループ層、Layer 0–19 NVFP4 + Layer 20–23 MXFP8 + BF16 dense/KV、再量子化なし）に対するネイティブ・ロスレス対応と Volta `sm_70` 最適化に加え、**DSpark**（`mtp.safetensors`）と [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) **DFlash2**（`dflash/*`）の両投機デコード、さらにオプトインの Global INT8-G64 KV（`--kv-dtype int8`）と Per-Row INT8/FP8 LM Head（`--lm-head-dtype int8|fp8`）を実装しています。
 
 **2 × Tesla V100-SXM2 16 GB**（PCIe P2P、電力上限 **150 W**、CUDA 12.8、CUDA Graphs 有効）での実測結果:
 
@@ -12,33 +12,31 @@
 
 | ワークロード / モード | NInfer（ロスレス NVFP4+MXFP8） | `llama.cpp` `UD-Q4_K_XL` | `llama.cpp` `UD-Q8_K_XL` |
 |---|---:|---:|---:|
-| エッセイ 256 tok、C=1 Normal / DSpark-2 / DSpark-3（e2e） | **142.8** / **129.0** / **129.0 tok/s** | 30.7 tok/s | 29.3 tok/s |
-| エッセイ 256 tok、C=1 / C=4 `temp=0.7, top_p=0.95`（CUDA Graph） | **139.5** / **270.6 tok/s** | — | — |
-| エッセイ 256 tok、C=4 Normal / DSpark-2（合計） | **271.9** / **209.6 tok/s** | 78.3 tok/s | 55.9 tok/s |
-| エッセイ 256 tok、C=8 Normal / DSpark-2（合計） | **358.4** / **238.3 tok/s** | — | — |
-| Python コードリファクタ 256 tok、C=1 Normal / DSpark-2 / DSpark-3（engine、3回平均 / ピーク） | **159.0** / **195.3**（peak **201.5**） / **188.6**（peak **198.8**）**tok/s** | — | — |
-| ~2.6K tok プロンプトデコード、C=1 Normal / DSpark-3（`in=2,648`, `gen=128`） | **145.1** / **172.7 tok/s** | — | — |
-| ~4.2K tok ニードル検索、C=1 Normal / DSpark-3 | **130.7** / **152.6 tok/s** | — | — |
-| ~15.4K–16.3K tok 長文デコード、C=1 Normal / DSpark-3 | **114.8** / **110.7 tok/s** | — | — |
+| エッセイ 256 tok、C=1 Normal / DSpark-2 / DSpark-3 / DFlash2-7（e2e） | **155.3**（INT8 LM **161.1**） / **150.7** / **152.3** / **153.4 tok/s** | 30.7 tok/s | 29.3 tok/s |
+| エッセイ 256 tok、C=4 Normal / DSpark-2 / DSpark-3 / DFlash2-7（合計） | **313.5**（INT8 LM **316.7**） / **294.7** / **281.6** / **264.3 tok/s** | 78.3 tok/s | 55.9 tok/s |
+| エッセイ 256 tok、C=8 Normal / DSpark-2 / DSpark-3 / DFlash2-7（合計） | **391.8** / **357.8**（peak **362.6**） / **350.2** / **327.9 tok/s** | — | — |
+| Python コードリファクタ 256 tok、C=1 Normal / INT8 LM / DSpark-2 / DFlash2-7 | **159.8** / **165.9** / **176.0** / **189.7**（peak **198.4**・INT8 LM **192.2**）**tok/s** | — | — |
+| 既存コード編集（`in=712→256`）、C=1 Normal / INT8 LM / DSpark-3 / DFlash2-7 | **154.0** / **159.4** / **184.3** / **185.7**（peak **191.3** INT8 LM）**tok/s** | — | — |
+| ~4.9K tok 長文（`in=4,935`）、C=1 Normal / DSpark-3 / DFlash2-7（BF16 / INT8 KV） | **144.2**（`144.7`） / **250.4**（`243.3`） / **227.7**（`223.2`）**tok/s**（pf **3,785 / 3,789**） | — | — |
+| ~19.4K tok 長文（`in=19,392`）、C=1 Normal / DSpark-3 / DFlash2-7（BF16 / INT8 KV） | **134.7**（`135.7`） / **220.7**（**230.9**） / **209.2**（**215.3**）**tok/s**（pf **3,697 / 3,718**） | — | — |
 
-### Cold Prefill スループット・TTFT（512〜65,536 トークン）
+### Cold Prefill スループット・TTFT（512〜65,536 トークン、*Wave 8 サーバースイープ*）
 
-`ninfer-serve`（`--tp 2 --devices 0,1 --max-concurrency 1 --max-context 70000 --no-thinking --greedy`）、ウォームアップ（1,024 tok）除外、全件コールド実行（`prefix_cache_hit_tokens = 0`）、512〜16,385 tok は 3 回平均・32,768〜65,536 tok は 2 回平均:
+`ninfer-serve`（`--tp 2 --devices 0,1 --max-concurrency 1 --max-context 70000 --no-thinking --greedy`）、ウォームアップ除外、全件コールド実行（`prefix_cache_hit_tokens = 0`）、512〜16,384 tok は 3 回平均・32,768〜65,536 tok は 2 回平均（Audit P0–P3 最適化後の CLI 計測では 4.9K で **3,788.7 tok/s**、19.4K で **3,718.2 tok/s** までさらに向上）:
 
-| 入力トークン数 | Normal (`chunk=1024`) | Normal (`chunk=2048`) | DSpark-3 (`chunk=1024`) |
-|---:|---:|---:|---:|
-| 512 | **1,033.7 tok/s**（TTFT 0.50 s） | — | 1,001.5 tok/s（0.52 s） |
-| 1,023 | **1,014.5 tok/s**（TTFT 1.01 s） | — | 982.2 tok/s（1.05 s） |
-| 2,048 | **940.8 tok/s**（TTFT 2.18 s） | 928.3 tok/s（2.22 s） | 907.3 tok/s（2.27 s） |
-| 4,096 | **882.8 tok/s**（TTFT 4.65 s） | 876.1 tok/s（4.70 s） | 851.0 tok/s（4.83 s） |
-| 8,192 | **810.5 tok/s**（TTFT 10.13 s） | 809.3 tok/s（10.18 s） | 784.6 tok/s（10.47 s） |
-| 16,385 | 703.5 tok/s（TTFT 23.35 s） | **709.1 tok/s**（23.18 s） | 684.2 tok/s（24.00 s） |
-| 32,768 | 566.4 tok/s（TTFT 57.99 s） | **576.6 tok/s**（56.96 s） | 554.2 tok/s（59.22 s） |
-| 65,536 | 406.5 tok/s（TTFT 161.47 s） | **417.8 tok/s**（157.10 s） | 401.2 tok/s（163.62 s） |
+| 入力トークン数 | Normal (`chunk=1024`) | Normal (`chunk=2048`) | DSpark-3 (`chunk=1024`) | DSpark-7 (`chunk=2048`) |
+|---:|---:|---:|---:|---:|
+| 510 | **2,862.1 tok/s**（TTFT 0.18 s） | — | 2,767.2 tok/s（0.19 s） | — |
+| 1,022 | **3,427.6 tok/s**（TTFT 0.31 s） | — | 3,308.5 tok/s（0.32 s） | — |
+| 2,048 | 3,385.4 tok/s（TTFT 0.62 s） | **3,719.1 tok/s**（TTFT 0.56 s） | 3,267.3 tok/s（0.65 s） | 3,661.3 tok/s（0.57 s） |
+| 4,095 | 3,359.2 tok/s（TTFT 1.24 s） | **3,665.4 tok/s**（TTFT 1.15 s） | 3,231.7 tok/s（1.30 s） | 3,582.3 tok/s（1.18 s） |
+| 8,190 | 3,304.7 tok/s（TTFT 2.52 s） | **3,576.4 tok/s**（TTFT 2.35 s） | 3,180.2 tok/s（2.62 s） | 3,501.2 tok/s（2.40 s） |
+| 16,383 | 3,195.9 tok/s（TTFT 5.23 s） | **3,437.5 tok/s**（TTFT 4.86 s） | 3,076.7 tok/s（5.41 s） | 3,371.5 tok/s（4.94 s） |
+| 32,764 | 3,000.8 tok/s（TTFT 11.09 s） | **3,216.0 tok/s**（TTFT 10.33 s） | 2,897.7 tok/s（11.44 s） | 3,156.6 tok/s（10.52 s） |
+| 65,535 | 2,668.3 tok/s（TTFT 24.86 s） | **2,849.8 tok/s**（TTFT 23.28 s） | 2,588.7 tok/s（25.62 s） | 2,797.1 tok/s（23.71 s） |
 
-- 短〜中長文（512〜8K）では既定の `--prefill-chunk 1024` が **810〜1,034 tok/s** と高速で、16K 以上の長文では `--prefill-chunk 2048` が最大 +2.8%（64K で **417.8 tok/s**）上回ります。
-- DSpark-3 有効時の Prefill オーバーヘッドは全コンテキスト長で **1.3%〜3.6%** に収まります。
-- **503/503** の FP64/TP2/CUDA-Graph 演算子単体テスト（変更ホットカーネルすべて 0 B スタック/スピル）、PyTorch リファレンスとの **32/32** 完全トークン一致（Normal Graph/Eager・DSpark-2/3/5/7・Graph キャプチャ Direct BF16 サンプリング経路）、HF `AutoTokenizer` 一致、2.6K/4K/16K SWA-1024 / Paged-KV 長文デコード、ネイティブ 262K 最大コンテキスト計画、および `C=1..8` 並列サービングを検証済みです。複数トークン処理（Prefill・DSpark 検証・C≥2）の MoE 出力は `atomicAdd` で集約するため、長い生成は実行ごとにビット再現しません（DSpark 単発計測の tok/s にはドラフト受容率の揺らぎを含みます）。
+- Volta `sm_70` Tensor Core FlashAttention・Zero-SplitK `TileM=64` 負荷分散 MoE・二重バッファ `128×128`/`64×64` BF16 GEMM・2D 並列 ShortConv に加え、Audit P0–P3 最適化（`ninfer_inkling2_ops` の RDC OFF 分離＋起動時モジュール事前ウォームアップ、`.cs` L2 ストリーミングロード、3-way ハイブリッド Decode/Verify Attention＋2バケット CUDA Graph キャッシュ、`C=2..8` バッチ適応ドラフト制御、オプトイン Global INT8-G64 KV・FP32-FMA INT8/FP8 LM Head）により、19.4K 長文デコードは旧 15.4K 比 **+17.3%**（Normal）・**1.99×〜2.09×**（DSpark-3）、C=8 Essay 投機スループットは **+50.2%** 向上しました。
+- `ninfer_inkling2_ops_test` **全件 PASS**（Hybrid QHead vs GQA-3/Volta-TC・Global INT8-G64 KV・INT8/FP8 LM Head・`test_dflash2_ops`・Volta TC Prefill・バッチ `AdaptiveDraftController` 等、ホットカーネル 0 B スタック/スピル）、PyTorch リファレンスとの **11/11 モード 32/32 完全トークン一致**（Normal Graph/Eager・DSpark-2/3・DFlash2-7 Graph/Eager・INT8 KV・INT8/FP8 LM Head）、`reference.py --test-dflash2` PASS（平均 `6.00/7` 採択）、4.9K / 19.4K ニードル検索 **4/4 PASS**（BF16 & INT8 KV）、HF `AutoTokenizer` 一致、ネイティブ 262K 最大コンテキスト計画、および `C=1..8` 並列サービングを検証済みです。複数トークン処理の MoE 出力は `atomicAdd` で集約するため、長い生成は実行ごとにビット再現しません。オプトインの `--kv-dtype int8` / `--lm-head-dtype int8|fp8` は既定 OFF であり、別途 GPQA/MMLU 等の評価は未実施です。
 - **V100-32GB×2 互換性**: VRAM 計画や P2P / NVLink / 非 P2P（CUDA UVA ステージング）フォールバック経路は 16 GB VRAM や PCIe 固定の前提を持たないため、同一の `sm_70` ビルドで **2× V100-32GB**（NVLink / PCIe P2P / 非 P2P）および単体 **V100-32GB (`--tp 1`)** に対応します（物理 32 GB V100 実機での単独ベンチマーク計測は未記録です）。
 
 ### Inkling-2-Mini クイックスタート
@@ -48,7 +46,7 @@
 cmake -S . -B build-sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
 ninja -C build-sm70 ninfer ninfer-serve ninfer_inkling2_ops_test
 
-# 2. Hugging Face チェックポイントを無劣化変換（mtp.safetensors も自動同梱）
+# 2. Hugging Face チェックポイントを無劣化変換（mtp.safetensors / DFlash2 を同梱可能）
 python3 tools/convert/inkling2_mini/convert.py \
   --model-dir /path/to/Inkling-2-Mini \
   --output /path/to/inkling2_mini_nvfp4_mxfp8.ninfer
@@ -57,10 +55,11 @@ python3 tools/convert/inkling2_mini/convert.py \
 ./build-sm70/apps/ninfer-serve /path/to/inkling2_mini_nvfp4_mxfp8.ninfer \
   --tp 2 --devices 0,1 --max-concurrency 8 --max-context 8192 --port 8080
 
-# 4. DSpark-3 投機デコード起動（コード生成・長文低遅延向け）
-./build-sm70/apps/ninfer-serve /path/to/inkling2_mini_nvfp4_mxfp8.ninfer \
-  --tp 2 --devices 0,1 --spec mtp --draft-tokens 3 \
-  --max-concurrency 4 --max-context 8192 --port 8080
+# 4. DFlash2-7 投機デコード＋オプトイン INT8 KV / INT8 LM Head 起動例
+./build-sm70/apps/ninfer-serve /path/to/inkling2_mini_dflash2.ninfer \
+  --tp 2 --devices 0,1 --spec dflash --draft-tokens 7 \
+  --kv-dtype int8 --lm-head-dtype int8 \
+  --max-concurrency 4 --max-context 32768 --port 8080
 ```
 
 変換オプション、Volta 最適化の詳細、制限事項については [docs/inkling2-mini.md](docs/inkling2-mini.md) を参照してください。

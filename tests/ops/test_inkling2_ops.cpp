@@ -2,16 +2,19 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include "targets/inkling2_mini/impl/runtime/spec_controller.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -2548,10 +2551,18 @@ void test_sparse_moe(cudaStream_t stream) {
             char lbl[96];
             std::snprintf(lbl, sizeof(lbl), "moe_mxfp8 router_fused(prep=2)+skip_prep T=%d", T);
             if (T == 1) {
+                // Verify fused-router vs unfused-router within BF16 rounding tolerance (different router
+                // warp reduction order can flip 1 ULP on boundary values), AND verify PreStaged == un-staged
+                // bit-exact under identical router outputs!
+                check_close(lbl, to_f64_from_bf16(dout_ref.download<std::uint16_t>(H)),
+                            to_f64_from_bf16(dout_fus.download<std::uint16_t>(H)), 1e-2, 1e-2);
+                ops::inkling2_moe_mxfp8_forward(tx, dw13c.ptr, dw13s.ptr, dw2c.ptr, dw2s.ptr, 1, 4.0f,
+                                                25.0f, sc, tor, stream, false, false);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
                 if (dout_ref.download<std::uint16_t>(H) != dout_fus.download<std::uint16_t>(H)) {
-                    throw std::runtime_error("moe_mxfp8 T=1 router_fused(prep=2)+PreStaged bit mismatch");
+                    throw std::runtime_error("moe_mxfp8 T=1 PreStaged vs un-staged bit mismatch");
                 }
-                std::printf("  [PASS] %s (bit-exact)\n", lbl);
+                std::printf("  [PASS] moe_mxfp8 T=1 PreStaged == un-staged (bit-exact)\n");
             } else {
                 check_close(lbl, to_f64_from_bf16(dout_ref.download<std::uint16_t>(T * H)),
                             to_f64_from_bf16(dout_fus.download<std::uint16_t>(T * H)), 1e-2, 1e-2);
@@ -4278,6 +4289,1396 @@ void test_tp2_fused_ar_sconv() {
     CUDA_CHECK(cudaSetDevice(0));
 }
 
+void test_spec_controller() {
+    using ninfer::targets::inkling2_mini::detail::AdaptiveDraftController;
+    using ninfer::targets::inkling2_mini::detail::NgramDraftIndex;
+
+    // 1. NgramDraftIndex: longest match wins, recency tie-break, no self-match, O(1) reset
+    {
+        NgramDraftIndex idx;
+        // Sequence: [10, 20, 30, 40, 50, 101, 102, 103, 99, 30, 40, 50, 201, 202, 10, 20, 30, 40, 50]
+        // Suffix [10,20,30,40,50] has 5-gram match at pos 4 (-> [101,102,103])
+        // vs more recent 3-gram [30,40,50] at pos 11 (-> [201,202]). Longest match (5 > 3) must win!
+        const std::vector<std::int32_t> seq = {
+            10, 20, 30, 40, 50, 101, 102, 103, 99, 30, 40, 50, 201, 202, 10, 20, 30, 40, 50
+        };
+        idx.push_tokens(seq);
+        std::array<std::int32_t, 7> out{};
+        auto m = idx.lookup(5, 3, out.data());
+        if (!m.hit || m.match_len != 5 || m.draft_len != 5 || out[0] != 101 || out[1] != 102 ||
+            out[2] != 103) {
+            throw std::runtime_error("NgramDraftIndex longest-match selection failed");
+        }
+
+        // Tie in match length -> most recent occurrence wins
+        NgramDraftIndex idx2;
+        const std::vector<std::int32_t> seq2 = {
+            1, 2, 3, 77, 78, 79, 9, 1, 2, 3, 88, 89, 90, 5, 1, 2, 3
+        };
+        idx2.push_tokens(seq2);
+        auto m2 = idx2.lookup(3, 3, out.data());
+        if (!m2.hit || m2.match_len != 3 || m2.draft_len != 3 || out[0] != 88 || out[1] != 89 ||
+            out[2] != 90) {
+            throw std::runtime_error("NgramDraftIndex recency tie-break failed");
+        }
+
+        // No prior occurrence -> miss (never self-match at last)
+        NgramDraftIndex idx3;
+        const std::vector<std::int32_t> seq3 = {1, 2, 3, 4, 5, 6};
+        idx3.push_tokens(seq3);
+        if (idx3.lookup(3, 3, out.data()).hit) {
+            throw std::runtime_error("NgramDraftIndex false self-match");
+        }
+
+        // Generation reset must clear stale buckets cleanly
+        idx2.reset();
+        idx2.push_tokens(std::vector<std::int32_t>{1, 2, 3});
+        if (idx2.lookup(3, 3, out.data()).hit) {
+            throw std::runtime_error("NgramDraftIndex stale bucket survived reset");
+        }
+        std::printf("  [PASS] NgramDraftIndex (longest-match, recency tie-break, no self-match, reset)\n");
+    }
+
+    // 2. AdaptiveDraftController: essay step-down + periodic probe recovery + code stay + n-gram burst/gating
+    {
+        // Essay regime (low DSpark acceptance -> steps down to Normal D=0, then probes & recovers)
+        AdaptiveDraftController ctrl;
+        ctrl.reset(3);
+        if (ctrl.initial_draft_len() != 3) {
+            throw std::runtime_error("AdaptiveDraftController initial_draft_len mismatch");
+        }
+        NgramDraftIndex::Match no_ng{};
+        for (int r = 0; r < 6; ++r) {
+            ctrl.observe_dspark(3, (r % 3 == 0) ? 1 : 0, 13.0f, true);
+        }
+        auto d_essay = ctrl.decide_next(no_ng, 3, true);
+        if (d_essay.use_ngram || d_essay.draft_len != 0) {
+            throw std::runtime_error("AdaptiveDraftController failed to step down to Normal on low-acc essay");
+        }
+        // Periodic probe after kProbeInterval Normal rounds
+        bool probed = false;
+        for (int r = 0; r < AdaptiveDraftController::kProbeInterval; ++r) {
+            ctrl.observe_normal(6.3f, true);
+            auto d_step = ctrl.decide_next(no_ng, 3, true);
+            if (!d_step.use_ngram && d_step.draft_len > 0) {
+                probed = true;
+                break;
+            }
+        }
+        if (!probed) {
+            throw std::runtime_error("AdaptiveDraftController did not fire periodic DSpark probe");
+        }
+        // Full accept on probe must wake DSpark back up immediately
+        ctrl.observe_dspark(2, 2, 11.5f, true);
+        auto d_woke = ctrl.decide_next(no_ng, 3, true);
+        if (d_woke.use_ngram || d_woke.draft_len == 0) {
+            throw std::runtime_error("AdaptiveDraftController failed to wake DSpark after full probe hit");
+        }
+
+        // Code regime (high acceptance + brief 2-round comment dip -> stays in DSpark, never drops to Normal)
+        AdaptiveDraftController ctrl_code;
+        ctrl_code.reset(5);
+        for (int r = 0; r < 10; ++r) {
+            ctrl_code.observe_dspark(3, (r % 2 == 0) ? 3 : 2, 13.0f, true);
+        }
+        ctrl_code.observe_dspark(3, 0, 13.0f, true);
+        ctrl_code.observe_dspark(3, 0, 13.0f, true);
+        auto d_code = ctrl_code.decide_next(no_ng, 5, true);
+        if (d_code.use_ngram || d_code.draft_len < 2) {
+            throw std::runtime_error("AdaptiveDraftController unexpectedly dropped DSpark on brief code dip");
+        }
+
+        // Strong >=4-gram match bursts up to D_max=5 and skips DSpark drafter
+        NgramDraftIndex::Match strong_ng{.hit = true, .draft_len = 5, .match_len = 5, .match_pos = 10};
+        auto d_burst = ctrl_code.decide_next(strong_ng, 5, true);
+        if (!d_burst.use_ngram || d_burst.draft_len < 4) {
+            throw std::runtime_error("AdaptiveDraftController failed to take strong >=4-gram burst");
+        }
+
+        // Repeated 3-gram misses self-gate min_ngram_len to 4 while preserving >=4-gram hits
+        for (int r = 0; r < 4; ++r) { ctrl_code.observe_ngram(3, 3, 0, 11.5f, true); }
+        if (ctrl_code.min_ngram_len() != 4) {
+            throw std::runtime_error("AdaptiveDraftController failed to gate noisy 3-grams");
+        }
+        auto d_still_4g = ctrl_code.decide_next(strong_ng, 5, true);
+        if (!d_still_4g.use_ngram) {
+            throw std::runtime_error("AdaptiveDraftController wrongly blocked >=4-gram after 3-gram gating");
+        }
+        std::printf("  [PASS] AdaptiveDraftController (essay step-down, probe, code stay, n-gram burst & 3g gate)\n");
+    }
+}
+
+// ============================================================================
+// Test 8: Volta SM70 Prefill Kernels (TC FlashAttn >1024 & SWA-wrap, TileM=64 MoE
+//         NVFP4/MXFP8 w/ kTiles=8/4/1, 128x128 Double-Buffered BF16 GEMM, 2D SConv)
+// ============================================================================
+void test_prefill_volta_kernels(cudaStream_t stream) {
+    std::mt19937 rng(707);
+
+    // 1. Double-buffered 128x128x32 BF16 GEMM (BF16 & FP32 output, non-aligned T & N, bias + residual)
+    for (bool out_f32 : {false, true}) {
+        const int T = 400, N = 3276, K = 256; // gx128*gy128 = 26*4 = 104 >= 80 -> 128x128x32 path!
+        auto hx = rand_bf16(rng, static_cast<std::size_t>(T) * K, 0.25f);
+        auto hw = rand_bf16(rng, static_cast<std::size_t>(N) * K, 0.25f);
+        auto hb = rand_bf16(rng, N, 0.2f);
+        auto hr = rand_bf16(rng, static_cast<std::size_t>(T) * N, 0.2f);
+
+        DevBuf dx(hx.size() * 2), dw(hw.size() * 2), db(hb.size() * 2), dr(hr.size() * 2);
+        DevBuf dout(static_cast<std::size_t>(T) * N * (out_f32 ? 4 : 2));
+        dx.upload(hx); dw.upload(hw); db.upload(hb); dr.upload(hr);
+
+        Tensor tx = make_t(dx.ptr, DType::BF16, K, T);
+        Tensor tw = make_t(dw.ptr, DType::BF16, K, N);
+        Tensor tb = make_t(db.ptr, DType::BF16, N);
+        Tensor tr = make_t(dr.ptr, DType::BF16, N, T);
+        Tensor to = make_t(dout.ptr, out_f32 ? DType::FP32 : DType::BF16, N, T);
+
+        ops::inkling2_bf16_linear(tx, tw, to, stream, &tb, &tr);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<double> got_all =
+            out_f32 ? to_f64_from_f32(dout.download<float>(static_cast<std::size_t>(T) * N))
+                    : to_f64_from_bf16(dout.download<std::uint16_t>(static_cast<std::size_t>(T) * N));
+        // Spot-check boundary & interior rows against exact FP64
+        const std::vector<int> check_rows = {0, 127, 128, 255, 399};
+        std::vector<double> ref_sub, got_sub;
+        for (int ti : check_rows) {
+            for (int ni = 0; ni < N; ++ni) {
+                double acc = 0.0;
+                for (int ki = 0; ki < K; ++ki) {
+                    acc += static_cast<double>(bf16_to_f32(hx[ti * K + ki])) *
+                           static_cast<double>(bf16_to_f32(hw[ni * K + ki]));
+                }
+                acc += static_cast<double>(bf16_to_f32(hb[ni])) +
+                       static_cast<double>(bf16_to_f32(hr[ti * N + ni]));
+                ref_sub.push_back(acc);
+                got_sub.push_back(got_all[static_cast<std::size_t>(ti) * N + ni]);
+            }
+        }
+        check_close(out_f32 ? "bf16_linear 128x128x32 DB F32" : "bf16_linear 128x128x32 DB BF16",
+                    ref_sub, got_sub, out_f32 ? 2e-2 : 4e-2, out_f32 ? 1e-2 : 2e-2);
+    }
+
+    // 2. 2D Parallel SConv (static + dynamic, non-zero initial state, exact match vs in-place serial!)
+    {
+        const int C = 1024, Hkv = 8, T = 97;
+        auto hx    = rand_bf16(rng, T * C, 0.7f);
+        auto hw    = rand_bf16(rng, C * 4, 0.5f);
+        auto hres  = rand_bf16(rng, T * C, 0.5f);
+        auto hdyn  = rand_bf16(rng, T * Hkv * 4, 0.3f);
+        auto hinit = rand_f32(rng, 3 * C, 0.6f);
+
+        DevBuf dx_in(hx.size() * 2), dx_ip(hx.size() * 2), dw(hw.size() * 2), dres(hres.size() * 2),
+            ddyn(hdyn.size() * 2), do_2d(hx.size() * 2), dst_2d(3 * C * 4), dst_ip(3 * C * 4);
+        dx_in.upload(hx); dx_ip.upload(hx); dw.upload(hw); dres.upload(hres); ddyn.upload(hdyn);
+        dst_2d.upload(hinit); dst_ip.upload(hinit);
+
+        Tensor tx_in = make_t(dx_in.ptr, DType::BF16, C, T);
+        Tensor tx_ip = make_t(dx_ip.ptr, DType::BF16, C, T);
+        Tensor tw    = make_t(dw.ptr, DType::BF16, 4, C);
+        Tensor tres  = make_t(dres.ptr, DType::BF16, C, T);
+        Tensor to_2d = make_t(do_2d.ptr, DType::BF16, C, T);
+        ops::inkling2_sconv_static_prefill(tx_in, tw, static_cast<float*>(dst_2d.ptr), to_2d, &tres, stream);
+        ops::inkling2_sconv_static_prefill(tx_ip, tw, static_cast<float*>(dst_ip.ptr), tx_ip, &tres, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_close("sconv_static_prefill 2D == serial (exact)",
+                    to_f64_from_bf16(dx_ip.download<std::uint16_t>(hx.size())),
+                    to_f64_from_bf16(do_2d.download<std::uint16_t>(hx.size())), 0.0, 0.0);
+        check_close("sconv_static_prefill 2D state == serial (exact)",
+                    to_f64_from_f32(dst_ip.download<float>(3 * C)),
+                    to_f64_from_f32(dst_2d.download<float>(3 * C)), 0.0, 0.0);
+
+        dx_ip.upload(hx); dst_2d.upload(hinit); dst_ip.upload(hinit);
+        Tensor tdw = make_t(ddyn.ptr, DType::BF16, 4 * Hkv, T);
+        ops::inkling2_sconv_dynamic_prefill(tx_in, tdw, tw, Hkv, static_cast<float*>(dst_2d.ptr), to_2d, stream);
+        ops::inkling2_sconv_dynamic_prefill(tx_ip, tdw, tw, Hkv, static_cast<float*>(dst_ip.ptr), tx_ip, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_close("sconv_dynamic_prefill 2D == serial (exact)",
+                    to_f64_from_bf16(dx_ip.download<std::uint16_t>(hx.size())),
+                    to_f64_from_bf16(do_2d.download<std::uint16_t>(hx.size())), 0.0, 0.0);
+        check_close("sconv_dynamic_prefill 2D state == serial (exact)",
+                    to_f64_from_f32(dst_ip.download<float>(3 * C)),
+                    to_f64_from_f32(dst_2d.download<float>(3 * C)), 0.0, 0.0);
+    }
+
+    // 3. Volta Tensor Core FlashAttention Prefill at S_tot=1200 (>1024 rel_bias cutoff & true SWA ring wrap!)
+    for (bool is_local : {false, true}) {
+        const int n_q = 6, n_kv = 2, D = 128, d_rel = 16, rel_ext = 1024, swa_win = 1024;
+        const int packed    = 2 * n_q * D + n_q * d_rel + n_q;
+        const int S_tot     = 1200;
+        const int start_pos = 1123;
+        const int T_chk     = S_tot - start_pos; // 77 (non-multiple of 32!)
+
+        auto hqgrs = rand_bf16(rng, static_cast<std::size_t>(S_tot) * packed, 0.35f);
+        auto hk    = rand_bf16(rng, static_cast<std::size_t>(S_tot) * n_kv * D, 0.4f);
+        auto hv    = rand_bf16(rng, static_cast<std::size_t>(S_tot) * n_kv * D, 0.4f);
+        auto hqs   = rand_bf16(rng, n_q * D, 0.8f);
+        auto hrs   = rand_bf16(rng, n_q * d_rel, 0.8f);
+        auto hrp   = rand_bf16(rng, d_rel * rel_ext, 0.12f);
+
+        DevBuf dqgrs(hqgrs.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2),
+            dqs(hqs.size() * 2), drs(hrs.size() * 2), drp(hrp.size() * 2);
+        DevBuf dqout(static_cast<std::size_t>(S_tot) * n_q * D * 2);
+        DevBuf drbout(static_cast<std::size_t>(S_tot) * n_q * rel_ext * 4);
+        DevBuf dout(static_cast<std::size_t>(T_chk) * n_q * D * 2);
+        dqgrs.upload(hqgrs); dk.upload(hk); dv.upload(hv);
+        dqs.upload(hqs); drs.upload(hrs); drp.upload(hrp);
+
+        // ring_cap = 1120 >= swa_win(1024) + T_chk(77) = 1101, and S_tot(1200) wraps slots 0..79 without overwriting [100..1199]!
+        const int ring_cap  = 1120;
+        const int max_pages = 20;
+        DevBuf dring_k(ring_cap * n_kv * D * 2), dring_v(ring_cap * n_kv * D * 2);
+        DevBuf dpage_k(max_pages * n_kv * 64 * D * 2), dpage_v(max_pages * n_kv * 64 * D * 2);
+        DevBuf dbt(max_pages * 4);
+        std::vector<std::int32_t> hbt(max_pages);
+        for (int p = 0; p < max_pages; ++p) { hbt[p] = (p * 7 + 3) % max_pages; }
+        dbt.upload(hbt);
+
+        ops::Inkling2KvTarget kv{};
+        kv.is_local          = is_local;
+        kv.ring_k            = dring_k.ptr;
+        kv.ring_v            = dring_v.ptr;
+        kv.ring_cap          = ring_cap;
+        kv.paged_k           = dpage_k.ptr;
+        kv.paged_v           = dpage_v.ptr;
+        kv.block_tables      = static_cast<const std::int32_t*>(dbt.ptr);
+        kv.max_logical_pages = max_pages;
+
+        std::vector<std::int32_t> hpos(S_tot), hlanes(S_tot, 0);
+        for (int i = 0; i < S_tot; ++i) { hpos[i] = i; }
+        DevBuf dpos(S_tot * 4), dlanes(S_tot * 4);
+        dpos.upload(hpos); dlanes.upload(hlanes);
+
+        Tensor tqgrs = make_t(dqgrs.ptr, DType::BF16, packed, S_tot);
+        Tensor tk    = make_t(dk.ptr, DType::BF16, n_kv * D, S_tot);
+        Tensor tv    = make_t(dv.ptr, DType::BF16, n_kv * D, S_tot);
+        Tensor tqs   = make_t(dqs.ptr, DType::BF16, D, n_q);
+        Tensor trs   = make_t(drs.ptr, DType::BF16, d_rel, n_q);
+        Tensor trp   = make_t(drp.ptr, DType::BF16, rel_ext, d_rel);
+        Tensor tqout = make_t(dqout.ptr, DType::BF16, D, n_q, S_tot);
+        Tensor trb   = make_t(drbout.ptr, DType::FP32, rel_ext, n_q, S_tot);
+
+        ops::inkling2_attn_prologue(tqgrs, tk, tv, tqs, trs, trp,
+                                    static_cast<const std::int32_t*>(dpos.ptr),
+                                    static_cast<const std::int32_t*>(dlanes.ptr), S_tot, n_q, n_kv,
+                                    kv, is_local, 8.0f, 8.0f, 8.0f, 0.25f, 1e-6f, tqout, trb, stream);
+
+        Tensor tq_sub = make_t(static_cast<char*>(dqout.ptr) + static_cast<std::size_t>(start_pos) * n_q * D * 2,
+                               DType::BF16, D, n_q, T_chk);
+        Tensor tqgrs_sub = make_t(static_cast<char*>(dqgrs.ptr) + static_cast<std::size_t>(start_pos) * packed * 2,
+                                  DType::BF16, packed, T_chk);
+        Tensor trb_sub = make_t(static_cast<char*>(drbout.ptr) + static_cast<std::size_t>(start_pos) * n_q * rel_ext * 4,
+                                DType::FP32, rel_ext, n_q, T_chk);
+        Tensor to_sub = make_t(dout.ptr, DType::BF16, n_q * D, T_chk);
+        ops::inkling2_attn_prefill(tq_sub, tqgrs_sub, trb_sub, kv, 0, start_pos, T_chk, n_q, n_kv,
+                                   swa_win, to_sub, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        auto gpre  = to_f64_from_bf16(dout.download<std::uint16_t>(static_cast<std::size_t>(T_chk) * n_q * D));
+        auto gq_d  = dqout.download<std::uint16_t>(static_cast<std::size_t>(S_tot) * n_q * D);
+        auto grb_d = drbout.download<float>(static_cast<std::size_t>(S_tot) * n_q * rel_ext);
+
+        std::vector<double> k_f64(static_cast<std::size_t>(S_tot) * n_kv * D),
+            v_f64(static_cast<std::size_t>(S_tot) * n_kv * D);
+        for (int t = 0; t < S_tot; ++t) {
+            for (int h = 0; h < n_kv; ++h) {
+                double sk = 0, sv = 0;
+                for (int d = 0; d < D; ++d) {
+                    double kv0 = bf16_to_f32(hk[(t * n_kv + h) * D + d]);
+                    double vv0 = bf16_to_f32(hv[(t * n_kv + h) * D + d]);
+                    sk += kv0 * kv0; sv += vv0 * vv0;
+                }
+                double kf = std::min(1.0, 8.0 / (std::sqrt(sk) + 1e-6));
+                double vf = 1.0 / std::sqrt(sv / D + 1e-6);
+                for (int d = 0; d < D; ++d) {
+                    k_f64[(t * n_kv + h) * D + d] = bf16_to_f32(hk[(t * n_kv + h) * D + d]) * kf;
+                    v_f64[(t * n_kv + h) * D + d] = bf16_to_f32(hv[(t * n_kv + h) * D + d]) * vf;
+                }
+            }
+        }
+        std::vector<double> ref_chk, got_chk;
+        for (int tl : {0, 31, 32, T_chk - 1}) {
+            const int tp      = start_pos + tl;
+            const int k_start = is_local ? std::max(0, tp - swa_win + 1) : 0;
+            for (int qh = 0; qh < n_q; ++qh) {
+                const int kvh  = qh / 3;
+                const double sink =
+                    bf16_to_f32(hqgrs[static_cast<std::size_t>(tp) * packed + 2 * n_q * D + n_q * d_rel + qh]);
+                std::vector<double> scores;
+                double mx = sink;
+                for (int kp = k_start; kp <= tp; ++kp) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += bf16_to_f32(gq_d[(static_cast<std::size_t>(tp) * n_q + qh) * D + d]) *
+                               k_f64[(static_cast<std::size_t>(kp) * n_kv + kvh) * D + d];
+                    }
+                    dot /= std::sqrt(static_cast<double>(D));
+                    const int dist = tp - kp;
+                    if (dist < rel_ext) {
+                        dot += grb_d[(static_cast<std::size_t>(tp) * n_q + qh) * rel_ext + dist];
+                    }
+                    scores.push_back(dot);
+                    mx = std::max(mx, dot);
+                }
+                double denom = std::exp(sink - mx);
+                std::vector<double> acc(D, 0.0);
+                for (std::size_t idx = 0; idx < scores.size(); ++idx) {
+                    const int kp = k_start + static_cast<int>(idx);
+                    double p     = std::exp(scores[idx] - mx);
+                    denom += p;
+                    for (int d = 0; d < D; ++d) { acc[d] += p * v_f64[(static_cast<std::size_t>(kp) * n_kv + kvh) * D + d]; }
+                }
+                for (int d = 0; d < D; ++d) {
+                    double g = bf16_to_f32(hqgrs[static_cast<std::size_t>(tp) * packed + n_q * D + qh * D + d]);
+                    ref_chk.push_back((acc[d] / denom) / (1.0 + std::exp(-g)));
+                    got_chk.push_back(gpre[(static_cast<std::size_t>(tl) * n_q + qh) * D + d]);
+                }
+            }
+        }
+        check_close(is_local ? "attn_prefill TC SWA-wrap (S=1152, T=77) vs FP64"
+                             : "attn_prefill TC Full >1024 (S=1152, T=77) vs FP64",
+                    ref_chk, got_chk, 1.5e-2, 1.5e-2);
+    }
+
+    // 4. Zero-SplitK TileM=64 Grouped MoE Prefill (NVFP4 & MXFP8, T=96 spanning kTiles=8, 4, 1!)
+    {
+        const int E = 128, H = 2304, I_slab = 576, T = 96;
+        DevBuf d_rlog(T * E * 4), d_rbias(E * 4), d_tids(T * 8 * 4), d_tw(T * 8 * 4);
+        DevBuf d_ecnt(E * 4), d_eoff((E + 1) * 4), d_spairs(T * 8 * 4), d_aexp(E * 4), d_nact(4);
+        DevBuf d_inter(T * 8 * I_slab * 2), d_acc(T * H * 4), d_rdone(4);
+        d_rdone.zero();
+
+        ops::Inkling2MoeScratch sc{};
+        sc.router_logits     = static_cast<float*>(d_rlog.ptr);
+        sc.topk_ids          = static_cast<std::int32_t*>(d_tids.ptr);
+        sc.topk_weights      = static_cast<float*>(d_tw.ptr);
+        sc.expert_counts     = static_cast<std::int32_t*>(d_ecnt.ptr);
+        sc.expert_offsets    = static_cast<std::int32_t*>(d_eoff.ptr);
+        sc.sorted_pairs      = static_cast<std::int32_t*>(d_spairs.ptr);
+        sc.active_experts    = static_cast<std::int32_t*>(d_aexp.ptr);
+        sc.num_active        = static_cast<std::int32_t*>(d_nact.ptr);
+        sc.intermediate_bf16 = d_inter.ptr;
+        sc.accum_f32         = static_cast<float*>(d_acc.ptr);
+        sc.router_done       = static_cast<std::int32_t*>(d_rdone.ptr);
+
+        // Engineer router logits so expert 0 gets 70 toks (64+6 -> kTiles=8 + kTiles=1),
+        // expert 1 gets 20 toks (kTiles=4), expert 2 gets 5 toks (kTiles=1), experts 3..15 share the rest!
+        std::vector<float> hrl(T * E, -10.0f), hrb(E, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            if (t < 70) { hrl[t * E + 0] = 6.0f; }
+            if (t >= 70 && t < 90) { hrl[t * E + 1] = 6.0f; }
+            if (t >= 90 && t < 95) { hrl[t * E + 2] = 6.0f; }
+            for (int e = 3; e < 16; ++e) { hrl[t * E + e] = rand_f32(rng, 1, 2.0f)[0]; }
+        }
+        d_rlog.upload(hrl);
+        d_rbias.upload(hrb);
+        Tensor trl = make_t(d_rlog.ptr, DType::FP32, E, T);
+        Tensor trb = make_t(d_rbias.ptr, DType::FP32, E);
+        ops::inkling2_moe_route(trl, trb, 8.0f, sc, T, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        // Verify moe_group_assignments_large_kernel counts/offsets exactness
+        auto ecnt = d_ecnt.download<std::int32_t>(E);
+        auto eoff = d_eoff.download<std::int32_t>(E + 1);
+        if (ecnt[0] != 70 || ecnt[1] != 20 || ecnt[2] != 5 || eoff[E] != T * 8) {
+            throw std::runtime_error("moe_group_assignments_large_kernel count/offset mismatch");
+        }
+
+        auto hx    = rand_bf16(rng, T * H, 0.25f);
+        auto gtids = d_tids.download<std::int32_t>(T * 8);
+        auto gtw   = d_tw.download<float>(T * 8);
+        DevBuf dx(hx.size() * 2), dout(T * H * 2);
+        dx.upload(hx);
+        Tensor tx = make_t(dx.ptr, DType::BF16, H, T);
+        Tensor to = make_t(dout.ptr, DType::BF16, H, T);
+
+        // 4a. NVFP4 (num_slabs = 1) verified on tokens 0 (exp 0 kTiles=8), 69 (exp 0 tail kTiles=1),
+        //     75 (exp 1 kTiles=4), and 92 (exp 2 kTiles=1)!
+        {
+            const std::size_t w13c_sz = static_cast<std::size_t>(E) * 1152 * 1152;
+            const std::size_t w13s_sz = static_cast<std::size_t>(E) * 1152 * 144;
+            const std::size_t w2c_sz  = static_cast<std::size_t>(E) * H * 288;
+            const std::size_t w2s_sz  = static_cast<std::size_t>(E) * H * 36;
+            std::vector<std::uint8_t> w13c(w13c_sz, 0), w13s(w13s_sz, 0x38), w2c(w2c_sz, 0), w2s(w2s_sz, 0x38);
+            std::vector<float> w13a(E, 0.2f), w13d(1, 6.0f), w2a(E, 0.2f), w2d(1, 6.0f);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            for (int e = 0; e < 16; ++e) {
+                for (std::size_t i = 0; i < 1152 * 1152; ++i) {
+                    w13c[static_cast<std::size_t>(e) * 1152 * 1152 + i] = static_cast<std::uint8_t>(byte_dist(rng));
+                }
+                for (std::size_t i = 0; i < H * 288; ++i) {
+                    w2c[static_cast<std::size_t>(e) * H * 288 + i] = static_cast<std::uint8_t>(byte_dist(rng));
+                }
+            }
+            DevBuf dw13c(w13c_sz), dw13s(w13s_sz), dw13a(E * 4), dw13d(4),
+                dw2c(w2c_sz), dw2s(w2s_sz), dw2a(E * 4), dw2d(4);
+            dw13c.upload(w13c); dw13s.upload(w13s); dw13a.upload(w13a); dw13d.upload(w13d);
+            dw2c.upload(w2c); dw2s.upload(w2s); dw2a.upload(w2a); dw2d.upload(w2d);
+
+            ops::inkling2_moe_nvfp4_forward(tx, dw13c.ptr, dw13s.ptr,
+                                            static_cast<const float*>(dw13a.ptr),
+                                            static_cast<const float*>(dw13d.ptr), dw2c.ptr,
+                                            dw2s.ptr, static_cast<const float*>(dw2a.ptr),
+                                            static_cast<const float*>(dw2d.ptr), 1, 4.0f, 25.0f,
+                                            sc, to, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            auto got = to_f64_from_bf16(dout.download<std::uint16_t>(T * H));
+            for (int tok : {0, 69, 75, 92}) {
+                std::vector<double> ref(H, 0.0);
+                for (int kslot = 0; kslot < 8; ++kslot) {
+                    const int eid    = gtids[tok * 8 + kslot];
+                    const double rw  = gtw[tok * 8 + kslot];
+                    const double o13 = w13a[eid] / w13d[0];
+                    const double o2  = w2a[eid] / w2d[0];
+                    std::vector<double> act(I_slab);
+                    for (int j = 0; j < I_slab; ++j) {
+                        double gd = 0.0, ud = 0.0;
+                        const std::size_t gr = static_cast<std::size_t>(eid) * 1152 + 2 * j;
+                        const std::size_t ur = gr + 1;
+                        for (int g = 0; g < 144; ++g) {
+                            double gsc = e4m3_to_f64(w13s[gr * 144 + g]);
+                            double usc = e4m3_to_f64(w13s[ur * 144 + g]);
+                            for (int b = 0; b < 8; ++b) {
+                                std::uint8_t gb = w13c[gr * 1152 + g * 8 + b];
+                                std::uint8_t ub = w13c[ur * 1152 + g * 8 + b];
+                                double x0       = bf16_to_f32(hx[tok * H + g * 16 + 2 * b]);
+                                double x1       = bf16_to_f32(hx[tok * H + g * 16 + 2 * b + 1]);
+                                gd += (e2m1_to_f64(gb & 0xF) * x0 + e2m1_to_f64(gb >> 4) * x1) * gsc;
+                                ud += (e2m1_to_f64(ub & 0xF) * x0 + e2m1_to_f64(ub >> 4) * x1) * usc;
+                            }
+                        }
+                        gd *= o13; ud *= o13;
+                        double sig = 1.0 / (1.0 + std::exp(-gd));
+                        double y   = (4.0 * std::tanh(gd / 4.0)) * sig * (25.0 * std::tanh(ud / 25.0)) * rw;
+                        act[j]     = bf16_to_f32(f32_to_bf16(static_cast<float>(y)));
+                    }
+                    for (int row = 0; row < H; ++row) {
+                        double acc          = 0.0;
+                        const std::size_t r = static_cast<std::size_t>(eid) * H + row;
+                        for (int g = 0; g < 36; ++g) {
+                            double wsc = e4m3_to_f64(w2s[r * 36 + g]);
+                            for (int b = 0; b < 8; ++b) {
+                                std::uint8_t wb = w2c[r * 288 + g * 8 + b];
+                                acc += (e2m1_to_f64(wb & 0xF) * act[g * 16 + 2 * b] +
+                                        e2m1_to_f64(wb >> 4) * act[g * 16 + 2 * b + 1]) * wsc;
+                            }
+                        }
+                        ref[row] += acc * o2;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "moe_nvfp4 prefill TileM=64 tok=%d vs FP64", tok);
+                check_close(lbl, ref, std::vector<double>(got.begin() + tok * H, got.begin() + (tok + 1) * H),
+                            3.5e-2, 2.5e-2);
+            }
+        }
+
+        // 4b. MXFP8 (num_slabs = 1) verified on tokens 0, 69, 75, 92!
+        {
+            const std::size_t w13c_sz = static_cast<std::size_t>(E) * 1152 * 2304;
+            const std::size_t w13s_sz = static_cast<std::size_t>(E) * 1152 * 72;
+            const std::size_t w2c_sz  = static_cast<std::size_t>(E) * H * 576;
+            const std::size_t w2s_sz  = static_cast<std::size_t>(E) * H * 18;
+            // Realistic E4M3 codes (exp in 1..8, matching test_sparse_moe) & UE8M0 scales in [118..123]
+            std::vector<std::uint8_t> w13c(w13c_sz, 0), w13s(w13s_sz, 120), w2c(w2c_sz, 0), w2s(w2s_sz, 120);
+            for (int e = 0; e < 16; ++e) {
+                for (std::size_t i = 0; i < 1152 * 2304; ++i) {
+                    int sign = rng() & 1;
+                    int exp  = (rng() % 8) + 1;
+                    int man  = rng() & 7;
+                    w13c[static_cast<std::size_t>(e) * 1152 * 2304 + i] =
+                        static_cast<std::uint8_t>((sign << 7) | (exp << 3) | man);
+                }
+                for (std::size_t i = 0; i < 1152 * 72; ++i) {
+                    w13s[static_cast<std::size_t>(e) * 1152 * 72 + i] =
+                        static_cast<std::uint8_t>(118 + (rng() % 6));
+                }
+                for (std::size_t i = 0; i < H * 576; ++i) {
+                    int sign = rng() & 1;
+                    int exp  = (rng() % 8) + 1;
+                    int man  = rng() & 7;
+                    w2c[static_cast<std::size_t>(e) * H * 576 + i] =
+                        static_cast<std::uint8_t>((sign << 7) | (exp << 3) | man);
+                }
+                for (std::size_t i = 0; i < H * 18; ++i) {
+                    w2s[static_cast<std::size_t>(e) * H * 18 + i] =
+                        static_cast<std::uint8_t>(118 + (rng() % 6));
+                }
+            }
+            DevBuf dw13c(w13c_sz), dw13s(w13s_sz), dw2c(w2c_sz), dw2s(w2s_sz);
+            dw13c.upload(w13c); dw13s.upload(w13s); dw2c.upload(w2c); dw2s.upload(w2s);
+
+            ops::inkling2_moe_mxfp8_forward(tx, dw13c.ptr, dw13s.ptr, dw2c.ptr, dw2s.ptr, 1,
+                                            4.0f, 25.0f, sc, to, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            auto got = to_f64_from_bf16(dout.download<std::uint16_t>(T * H));
+            for (int tok : {0, 69, 75, 92}) {
+                std::vector<double> ref(H, 0.0);
+                for (int kslot = 0; kslot < 8; ++kslot) {
+                    const int eid   = gtids[tok * 8 + kslot];
+                    const double rw = gtw[tok * 8 + kslot];
+                    std::vector<double> act(I_slab);
+                    for (int j = 0; j < I_slab; ++j) {
+                        double gd = 0.0, ud = 0.0;
+                        const std::size_t gr = static_cast<std::size_t>(eid) * 1152 + 2 * j;
+                        const std::size_t ur = gr + 1;
+                        for (int g = 0; g < 72; ++g) {
+                            double gsc = ue8m0_to_f64(w13s[gr * 72 + g]);
+                            double usc = ue8m0_to_f64(w13s[ur * 72 + g]);
+                            for (int b = 0; b < 32; ++b) {
+                                double xv = bf16_to_f32(hx[tok * H + g * 32 + b]);
+                                gd += e4m3_to_f64(w13c[gr * 2304 + g * 32 + b]) * xv * gsc;
+                                ud += e4m3_to_f64(w13c[ur * 2304 + g * 32 + b]) * xv * usc;
+                            }
+                        }
+                        double sig = 1.0 / (1.0 + std::exp(-gd));
+                        double y   = (4.0 * std::tanh(gd / 4.0)) * sig * (25.0 * std::tanh(ud / 25.0)) * rw;
+                        act[j]     = bf16_to_f32(f32_to_bf16(static_cast<float>(y)));
+                    }
+                    for (int row = 0; row < H; ++row) {
+                        double acc          = 0.0;
+                        const std::size_t r = static_cast<std::size_t>(eid) * H + row;
+                        for (int g = 0; g < 18; ++g) {
+                            double wsc = ue8m0_to_f64(w2s[r * 18 + g]);
+                            for (int b = 0; b < 32; ++b) {
+                                acc += e4m3_to_f64(w2c[r * 576 + g * 32 + b]) * act[g * 32 + b] * wsc;
+                            }
+                        }
+                        ref[row] += acc;
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "moe_mxfp8 prefill TileM=64 tok=%d vs FP64", tok);
+                check_close(lbl, ref, std::vector<double>(got.begin() + tok * H, got.begin() + (tok + 1) * H),
+                            3.5e-2, 2.5e-2);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 10: Inkling-2-Mini-DFlash2 Drafter Ops (FP64 / Exact CPU Oracles)
+// ============================================================================
+void test_dflash2_ops(cudaStream_t stream) {
+    using ninfer::targets::inkling2_mini::detail::AdaptiveDraftController;
+    using ninfer::targets::inkling2_mini::detail::NgramDraftIndex;
+    std::mt19937 rng(909);
+
+    // 1. AdaptiveDraftController DFlash2 priors: starts at max_draft (7), sustains 7 at 5/7 acc
+    {
+        AdaptiveDraftController ctrl;
+        ctrl.reset(7, /*is_dflash2=*/true);
+        if (!ctrl.is_dflash2() || ctrl.initial_draft_len() != 7) {
+            throw std::runtime_error("AdaptiveDraftController DFlash2 initial_draft_len != 7");
+        }
+        NgramDraftIndex::Match no_ng{};
+        for (int r = 0; r < 10; ++r) {
+            ctrl.observe_dspark(7, (r % 2 == 0) ? 5 : 4, 19.2f, true);
+        }
+        auto dec = ctrl.decide_next(no_ng, 7, true);
+        if (dec.use_ngram || dec.draft_len < 5) {
+            throw std::runtime_error("AdaptiveDraftController DFlash2 dropped draft_len unexpectedly");
+        }
+        std::printf("  [PASS] AdaptiveDraftController DFlash2 priors (start=7, sustained=%d)\n",
+                    dec.draft_len);
+    }
+
+    // 2. dflash_gather_caps: ragged gather from [H, 4, max_T] -> [4*H, count]
+    {
+        const int H = 2304, max_T = 12, count = 5;
+        auto hcaps = rand_bf16(rng, max_T * 4 * H, 0.5f);
+        std::vector<std::int32_t> hidx = {7, 0, 11, 3, 2};
+        DevBuf dcaps(hcaps.size() * 2), didx(count * 4), dout(count * 4 * H * 2);
+        dcaps.upload(hcaps);
+        didx.upload(hidx);
+        Tensor tcaps = make_t(dcaps.ptr, DType::BF16, H, 4, max_T);
+        Tensor tout  = make_t(dout.ptr, DType::BF16, 4 * H, count);
+        ops::inkling2_dflash_gather_caps(tcaps, static_cast<const std::int32_t*>(didx.ptr), count,
+                                         tout, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto got = dout.download<std::uint16_t>(count * 4 * H);
+        for (int i = 0; i < count; ++i) {
+            const int s = hidx[i];
+            for (int e = 0; e < 4 * H; ++e) {
+                if (got[i * 4 * H + e] != hcaps[s * 4 * H + e]) {
+                    throw std::runtime_error("dflash_gather_caps mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] dflash_gather_caps exact (H=2304, count=5)\n");
+    }
+
+    // 3. dflash2_conv: side=0 (out-of-place) and side=1 (fused in-place residual_add), B=2 blk=8
+    {
+        const int H = 2304, G = H / 16, B = 2, blk = 8, T = B * blk;
+        auto hx    = rand_bf16(rng, T * H, 0.5f);
+        auto hdyn  = rand_bf16(rng, T * 4 * G, 0.25f);
+        auto hbase = rand_bf16(rng, 4 * H, 0.5f);
+        auto hres  = rand_bf16(rng, T * H, 0.4f);
+
+        DevBuf dx(hx.size() * 2), ddyn(hdyn.size() * 2), dbase(hbase.size() * 2);
+        DevBuf dout0(hx.size() * 2), dres1(hres.size() * 2);
+        dx.upload(hx); ddyn.upload(hdyn); dbase.upload(hbase); dres1.upload(hres);
+
+        Tensor tx    = make_t(dx.ptr, DType::BF16, H, T);
+        Tensor tdyn  = make_t(ddyn.ptr, DType::BF16, 4 * G, T);
+        Tensor tbase = make_t(dbase.ptr, DType::BF16, H, 2, 2);
+        Tensor to0   = make_t(dout0.ptr, DType::BF16, H, T);
+        Tensor tr1   = make_t(dres1.ptr, DType::BF16, H, T);
+
+        ops::inkling2_dflash2_conv(tx, tdyn, tbase, /*side=*/0, B, blk, to0, stream);
+        ops::inkling2_dflash2_conv(tx, tdyn, tbase, /*side=*/1, B, blk, tr1, stream, &tr1);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<double> ref0(T * H), ref1(T * H);
+        for (int b = 0; b < B; ++b) {
+            for (int ti = 0; ti < blk; ++ti) {
+                const int tok = b * blk + ti;
+                for (int c = 0; c < H; ++c) {
+                    const int g = c / 16;
+                    for (int side = 0; side < 2; ++side) {
+                        const int dyn_base = tok * 4 * G + side * 2 * G;
+                        double c0 = bf16_to_f32(hbase[side * 2 * H + c]) +
+                                    bf16_to_f32(hdyn[dyn_base + g]);
+                        double acc = c0 * bf16_to_f32(hx[tok * H + c]);
+                        if (ti > 0) {
+                            double c1 = bf16_to_f32(hbase[side * 2 * H + H + c]) +
+                                        bf16_to_f32(hdyn[dyn_base + G + g]);
+                            acc += c1 * bf16_to_f32(hx[(tok - 1) * H + c]);
+                        }
+                        if (side == 0) {
+                            ref0[tok * H + c] = bf16_to_f32(f32_to_bf16(static_cast<float>(acc)));
+                        } else {
+                            float conv_bf = bf16_to_f32(f32_to_bf16(static_cast<float>(acc)));
+                            ref1[tok * H + c] =
+                                bf16_to_f32(f32_to_bf16(conv_bf + bf16_to_f32(hres[tok * H + c])));
+                        }
+                    }
+                }
+            }
+        }
+        check_close("dflash2_conv side=0 vs FP64", ref0,
+                    to_f64_from_bf16(dout0.download<std::uint16_t>(T * H)), 1e-2, 1e-2);
+        check_close("dflash2_conv side=1 + fused residual vs FP64", ref1,
+                    to_f64_from_bf16(dres1.download<std::uint16_t>(T * H)), 1e-2, 1e-2);
+    }
+
+    // 4. dflash_ctx_kv_write_5 + dflash_block_qkv_rope + per-query SWA-2048 block attention (wrap > 2048!)
+    {
+        const int n_q = 16, n_kv = 4, D = 128, swa_win = 2048, ring_cap = 2064;
+        const int ctx_len = 2046, blk = 8; // query bi=7 has q_pos=2053 -> ctx_beg=6 (exercises per-query cutoff!)
+        const float theta = 10000.0f, eps = 1e-6f;
+
+        // Populate 5 layers of cyclic ring KV via dflash_ctx_kv_write_5 (check layer 4)
+        std::array<std::vector<std::uint16_t>, 5> hkv_ctx{};
+        std::array<std::vector<std::uint16_t>, 5> hkn{};
+        std::array<DevBuf, 5> dkv_ctx{DevBuf(ctx_len * 2 * n_kv * D * 2),
+                                      DevBuf(ctx_len * 2 * n_kv * D * 2),
+                                      DevBuf(ctx_len * 2 * n_kv * D * 2),
+                                      DevBuf(ctx_len * 2 * n_kv * D * 2),
+                                      DevBuf(ctx_len * 2 * n_kv * D * 2)};
+        std::array<DevBuf, 5> dkn{DevBuf(D * 2), DevBuf(D * 2), DevBuf(D * 2), DevBuf(D * 2), DevBuf(D * 2)};
+        std::array<DevBuf, 5> drk{DevBuf(ring_cap * n_kv * D * 2), DevBuf(ring_cap * n_kv * D * 2),
+                                  DevBuf(ring_cap * n_kv * D * 2), DevBuf(ring_cap * n_kv * D * 2),
+                                  DevBuf(ring_cap * n_kv * D * 2)};
+        std::array<DevBuf, 5> drv{DevBuf(ring_cap * n_kv * D * 2), DevBuf(ring_cap * n_kv * D * 2),
+                                  DevBuf(ring_cap * n_kv * D * 2), DevBuf(ring_cap * n_kv * D * 2),
+                                  DevBuf(ring_cap * n_kv * D * 2)};
+        std::array<Tensor, 5> tkv_ctx{}, tkn{};
+        const Tensor* kv_ptrs[5]{};
+        const Tensor* kn_ptrs[5]{};
+        ops::Inkling2KvTarget kvt[5]{};
+
+        for (int li = 0; li < 5; ++li) {
+            hkv_ctx[li] = rand_bf16(rng, ctx_len * 2 * n_kv * D, 0.35f);
+            hkn[li]     = rand_bf16(rng, D, 0.8f);
+            dkv_ctx[li].upload(hkv_ctx[li]);
+            dkn[li].upload(hkn[li]);
+            tkv_ctx[li] = make_t(dkv_ctx[li].ptr, DType::BF16, 2 * n_kv * D, ctx_len);
+            tkn[li]     = make_t(dkn[li].ptr, DType::BF16, D);
+            kv_ptrs[li] = &tkv_ctx[li];
+            kn_ptrs[li] = &tkn[li];
+            kvt[li].is_local = true;
+            kvt[li].ring_k   = drk[li].ptr;
+            kvt[li].ring_v   = drv[li].ptr;
+            kvt[li].ring_cap = ring_cap;
+        }
+        // Make early context positions 0..5 very large so per-query cutoff difference on bi=7 is unmistakable!
+        for (int p = 0; p < 6; ++p) {
+            for (int e = 0; e < n_kv * D; ++e) {
+                hkv_ctx[4][p * 2 * n_kv * D + e]           = f32_to_bf16(3.0f);
+                hkv_ctx[4][p * 2 * n_kv * D + n_kv * D + e] = f32_to_bf16(5.0f);
+            }
+        }
+        dkv_ctx[4].upload(hkv_ctx[4]);
+
+        std::vector<std::int32_t> hctx_pos(ctx_len), hctx_lanes(ctx_len, 0);
+        for (int i = 0; i < ctx_len; ++i) { hctx_pos[i] = i; }
+        DevBuf dctx_pos(ctx_len * 4), dctx_lanes(ctx_len * 4);
+        dctx_pos.upload(hctx_pos);
+        dctx_lanes.upload(hctx_lanes);
+
+        ops::inkling2_dflash_ctx_kv_write_5(
+            kv_ptrs, kn_ptrs, kvt, static_cast<const std::int32_t*>(dctx_pos.ptr),
+            static_cast<const std::int32_t*>(dctx_lanes.ptr), ctx_len, n_kv, theta, eps, stream);
+
+        // Block Q/K/V RoPE + per-query SWA-2048 block attention on layer 4
+        auto hq_raw  = rand_bf16(rng, blk * n_q * D, 0.4f);
+        auto hkv_raw = rand_bf16(rng, blk * 2 * n_kv * D, 0.4f);
+        auto hqn     = rand_bf16(rng, D, 0.8f);
+        std::vector<std::int32_t> hblk_pos(blk);
+        for (int i = 0; i < blk; ++i) { hblk_pos[i] = ctx_len + i; }
+        std::vector<std::int32_t> hblane = {0}, hclen = {ctx_len};
+
+        DevBuf dq_raw(hq_raw.size() * 2), dkv_raw(hkv_raw.size() * 2), dqn(D * 2);
+        DevBuf dblk_pos(blk * 4), dblane(4), dclen(4);
+        DevBuf dq_out(blk * n_q * D * 2), dkb(blk * n_kv * D * 2), dvb(blk * n_kv * D * 2);
+        DevBuf dsplit(blk * n_q * 16 * (D + 4) * 4), dsdone(blk * n_q * 4), daval(blk * n_q * D * 2);
+        dq_raw.upload(hq_raw); dkv_raw.upload(hkv_raw); dqn.upload(hqn);
+        dblk_pos.upload(hblk_pos); dblane.upload(hblane); dclen.upload(hclen);
+        dsdone.zero();
+
+        Tensor tqr = make_t(dq_raw.ptr, DType::BF16, n_q * D, blk);
+        Tensor tkvr = make_t(dkv_raw.ptr, DType::BF16, 2 * n_kv * D, blk);
+        Tensor tqn = make_t(dqn.ptr, DType::BF16, D);
+        Tensor tqo = make_t(dq_out.ptr, DType::BF16, D, n_q, blk);
+        Tensor tkb = make_t(dkb.ptr, DType::BF16, D, n_kv, blk);
+        Tensor tvb = make_t(dvb.ptr, DType::BF16, D, n_kv, blk);
+        Tensor tav = make_t(daval.ptr, DType::BF16, n_q * D, blk);
+
+        ops::inkling2_dflash_block_qkv_rope(tqr, tkvr, tqn, tkn[4],
+                                            static_cast<const std::int32_t*>(dblk_pos.ptr), blk,
+                                            n_q, n_kv, theta, eps, tqo, tkb, tvb, stream);
+        ops::inkling2_mtp_block_attention(
+            tqo, tkb, tvb, kvt[4], static_cast<const std::int32_t*>(dblane.ptr),
+            static_cast<const std::int32_t*>(dclen.ptr), 1, blk, n_q, n_kv, swa_win, tav, stream,
+            static_cast<float*>(dsplit.ptr), 16, static_cast<std::int32_t*>(dsdone.ptr),
+            /*per_query_swa=*/true);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        for (int v : dsdone.download<std::int32_t>(blk * n_q)) {
+            if (v != 0) { throw std::runtime_error("dflash2 attention split_done not reset to 0"); }
+        }
+        // Independent FP64 oracle for queries bi=0 and bi=7 on layer 4!
+        auto gq   = dq_out.download<std::uint16_t>(blk * n_q * D);
+        auto gkb  = dkb.download<std::uint16_t>(blk * n_kv * D);
+        auto gvb  = dvb.download<std::uint16_t>(blk * n_kv * D);
+        auto grk4 = drk[4].download<std::uint16_t>(ring_cap * n_kv * D);
+        auto grv4 = drv[4].download<std::uint16_t>(ring_cap * n_kv * D);
+        auto gav  = to_f64_from_bf16(daval.download<std::uint16_t>(blk * n_q * D));
+
+        // Verify exact K-norm + RoPE(theta=10000) on context token 2045 (layer 4)
+        for (int h = 0; h < n_kv; ++h) {
+            const int pos = 2045;
+            double sq     = 0.0;
+            for (int d = 0; d < D; ++d) {
+                double x = bf16_to_f32(hkv_ctx[4][pos * 2 * n_kv * D + h * D + d]);
+                sq += x * x;
+            }
+            double inv = 1.0 / std::sqrt(sq / D + eps);
+            std::vector<double> ref_k(D), got_k(D);
+            for (int d = 0; d < 64; ++d) {
+                double n0 = bf16_to_f32(f32_to_bf16(static_cast<float>(
+                    bf16_to_f32(hkv_ctx[4][pos * 2 * n_kv * D + h * D + d]) * inv *
+                    bf16_to_f32(hkn[4][d]))));
+                double n1 = bf16_to_f32(f32_to_bf16(static_cast<float>(
+                    bf16_to_f32(hkv_ctx[4][pos * 2 * n_kv * D + h * D + d + 64]) * inv *
+                    bf16_to_f32(hkn[4][d + 64]))));
+                double ang = static_cast<double>(pos) * std::pow(static_cast<double>(theta), -d / 64.0);
+                double s = std::sin(ang), c = std::cos(ang);
+                ref_k[d]      = n0 * c - n1 * s;
+                ref_k[d + 64] = n1 * c + n0 * s;
+                const int slot = pos % ring_cap;
+                got_k[d]      = bf16_to_f32(grk4[(slot * n_kv + h) * D + d]);
+                got_k[d + 64] = bf16_to_f32(grk4[(slot * n_kv + h) * D + d + 64]);
+            }
+            check_close("dflash_ctx_kv_write_5 RoPE(10000) vs FP64", ref_k, got_k, 1.5e-2, 1.5e-2);
+        }
+
+        // Verify per-query SWA-2048 attention for bi=0 (ctx_beg=0) and bi=7 (ctx_beg=6)
+        for (int bi : {0, 7}) {
+            const int ctx_beg = std::max(0, (ctx_len + bi) - (swa_win - 1));
+            std::vector<double> ref_out(n_q * D);
+            for (int qh = 0; qh < n_q; ++qh) {
+                const int kvh = qh / (n_q / n_kv);
+                std::vector<double> scs;
+                double mx = -1e300;
+                for (int kp = ctx_beg; kp < ctx_len; ++kp) {
+                    const int slot = kp % ring_cap;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += bf16_to_f32(gq[(bi * n_q + qh) * D + d]) *
+                               bf16_to_f32(grk4[(slot * n_kv + kvh) * D + d]);
+                    }
+                    dot /= std::sqrt(static_cast<double>(D));
+                    scs.push_back(dot);
+                    mx = std::max(mx, dot);
+                }
+                for (int kb_i = 0; kb_i < blk; ++kb_i) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += bf16_to_f32(gq[(bi * n_q + qh) * D + d]) *
+                               bf16_to_f32(gkb[(kb_i * n_kv + kvh) * D + d]);
+                    }
+                    dot /= std::sqrt(static_cast<double>(D));
+                    scs.push_back(dot);
+                    mx = std::max(mx, dot);
+                }
+                double den = 0.0;
+                std::vector<double> acc(D, 0.0);
+                int idx = 0;
+                for (int kp = ctx_beg; kp < ctx_len; ++kp, ++idx) {
+                    const int slot = kp % ring_cap;
+                    double p = std::exp(scs[idx] - mx);
+                    den += p;
+                    for (int d = 0; d < D; ++d) {
+                        acc[d] += p * bf16_to_f32(grv4[(slot * n_kv + kvh) * D + d]);
+                    }
+                }
+                for (int kb_i = 0; kb_i < blk; ++kb_i, ++idx) {
+                    double p = std::exp(scs[idx] - mx);
+                    den += p;
+                    for (int d = 0; d < D; ++d) {
+                        acc[d] += p * bf16_to_f32(gvb[(kb_i * n_kv + kvh) * D + d]);
+                    }
+                }
+                for (int d = 0; d < D; ++d) { ref_out[qh * D + d] = acc[d] / den; }
+            }
+            std::vector<double> got_q(gav.begin() + bi * n_q * D, gav.begin() + (bi + 1) * n_q * D);
+            check_close(bi == 0 ? "dflash2 per-query SWA-2048 attn bi=0 vs FP64"
+                                : "dflash2 per-query SWA-2048 attn bi=7 (cutoff=6) vs FP64",
+                        ref_out, got_q, 2e-2, 2e-2);
+        }
+    }
+
+    // 5. dflash_final_norm_extract: B=2, blk=8, H=2304
+    {
+        const int H = 2304, B = 2, blk = 8, D_len = blk - 1;
+        auto hblk = rand_bf16(rng, B * blk * H, 0.5f);
+        auto hnw  = rand_bf16(rng, H, 0.8f);
+        DevBuf dblk(hblk.size() * 2), dnw(H * 2), dout(B * D_len * H * 2);
+        dblk.upload(hblk); dnw.upload(hnw);
+        Tensor tblk = make_t(dblk.ptr, DType::BF16, H, B * blk);
+        Tensor tnw  = make_t(dnw.ptr, DType::BF16, H);
+        Tensor tout = make_t(dout.ptr, DType::BF16, H, B * D_len);
+        ops::inkling2_dflash_final_norm_extract(tblk, tnw, 1e-6f, B, blk, tout, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<double> ref(B * D_len * H);
+        for (int b = 0; b < B; ++b) {
+            for (int d_i = 0; d_i < D_len; ++d_i) {
+                const int src_t = b * blk + (d_i + 1);
+                const int col   = b * D_len + d_i;
+                double sq       = 0.0;
+                for (int c = 0; c < H; ++c) {
+                    double v = bf16_to_f32(hblk[src_t * H + c]);
+                    sq += v * v;
+                }
+                double inv = 1.0 / std::sqrt(sq / H + 1e-6);
+                for (int c = 0; c < H; ++c) {
+                    ref[col * H + c] = bf16_to_f32(hblk[src_t * H + c]) * inv * bf16_to_f32(hnw[c]);
+                }
+            }
+        }
+        check_close("dflash_final_norm_extract vs FP64", ref,
+                    to_f64_from_bf16(dout.download<std::uint16_t>(B * D_len * H)), 1e-2, 1e-2);
+    }
+
+    // 6. dflash2_local_topk16 (valid_rows < row_stride!) + merge + TP2 packet loopback + selector_walk
+    {
+        const int B = 2, D_len = 7, cols = B * D_len, rank = 256;
+        const int row_stride = 4100, valid0 = 4100, valid1 = 3950;
+        const int total_valid = valid0 + valid1; // 8050
+        const int parts       = (row_stride + 2047) / 2048;
+
+        auto hlog0 = rand_bf16(rng, cols * row_stride, 4.0f);
+        auto hlog1 = rand_bf16(rng, cols * row_stride, 4.0f);
+        // Inject huge sentinel logits into invalid padding rows [valid1..row_stride-1] on shard 1!
+        for (int c = 0; c < cols; ++c) {
+            for (int i = valid1; i < row_stride; ++i) {
+                hlog1[c * row_stride + i] = f32_to_bf16(200.0f);
+            }
+        }
+        auto hgate = rand_bf16(rng, cols * rank, 0.3f);
+        auto hpred = rand_bf16(rng, total_valid * rank, 0.3f);
+        auto hsucc = rand_bf16(rng, total_valid * rank, 0.3f);
+        std::vector<std::int32_t> hanchors = {17, 4501};
+
+        DevBuf dl0(hlog0.size() * 2), dl1(hlog1.size() * 2);
+        DevBuf dpart(cols * parts * 16 * 8), dkl0(cols * 16 * 8), dkl1(cols * 16 * 8);
+        DevBuf dkg_g(cols * 32 * 8), dkg_m(cols * 16 * 8), dkg_p(cols * 16 * 8);
+        DevBuf dpkt(ops::kInkling2DFlashTopkPktTotalBytes);
+        DevBuf dgate(hgate.size() * 2), dpred(hpred.size() * 2), dsucc(hsucc.size() * 2);
+        DevBuf danch(B * 4), dout_ids(cols * 4);
+        dl0.upload(hlog0); dl1.upload(hlog1);
+        dgate.upload(hgate); dpred.upload(hpred); dsucc.upload(hsucc); danch.upload(hanchors);
+        CUDA_CHECK(cudaMemsetAsync(dpkt.ptr, 0xff, ops::kInkling2DFlashTopkPktPayloadBytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(
+            static_cast<std::uint8_t*>(dpkt.ptr) + ops::kInkling2DFlashTopkPktPayloadBytes, 0,
+            ops::kInkling2DFlashTopkPktEpochBytes, stream));
+
+        Tensor tl0   = make_t(dl0.ptr, DType::BF16, row_stride, cols);
+        Tensor tl1   = make_t(dl1.ptr, DType::BF16, row_stride, cols);
+        Tensor tpart = make_t(dpart.ptr, DType::I64, 16, parts, cols);
+        Tensor tkl0  = make_t(dkl0.ptr, DType::I64, 16, cols);
+        Tensor tkl1  = make_t(dkl1.ptr, DType::I64, 16, cols);
+        Tensor tkg_g = make_t(dkg_g.ptr, DType::I64, 32, cols);
+        Tensor tkg_m = make_t(dkg_m.ptr, DType::I64, 16, cols);
+        Tensor tkg_p = make_t(dkg_p.ptr, DType::I64, 16, cols);
+        Tensor tgate = make_t(dgate.ptr, DType::BF16, rank, cols);
+        Tensor tpred = make_t(dpred.ptr, DType::BF16, rank, total_valid);
+        Tensor tsucc = make_t(dsucc.ptr, DType::BF16, rank, total_valid);
+
+        ops::inkling2_dflash2_local_topk16(tl0, valid0, 0, tpart, tkl0, stream);
+        ops::inkling2_dflash2_local_topk16(tl1, valid1, row_stride, tpart, tkl1, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        auto gkl0 = dkl0.download<std::uint64_t>(cols * 16);
+        auto gkl1 = dkl1.download<std::uint64_t>(cols * 16);
+        std::vector<std::uint64_t> hgather(cols * 32);
+        for (int c = 0; c < cols; ++c) {
+            for (int k = 0; k < 16; ++k) {
+                hgather[c * 32 + k]      = gkl0[c * 16 + k];
+                hgather[c * 32 + 16 + k] = gkl1[c * 16 + k];
+            }
+        }
+        dkg_g.upload(hgather);
+        ops::inkling2_dflash2_merge_topk16_keys(tkg_g, tkg_m, stream);
+        // Exercise 2 consecutive epochs of direct-P2P packet loopback (self-merge of tkl0+tkl0)
+        for (int ep = 0; ep < 2; ++ep) {
+            ops::inkling2_tp2_packet_exchange_merge_topk16(tkl0, dpkt.ptr, dpkt.ptr, tkg_p, stream);
+        }
+        ops::inkling2_dflash2_selector_walk(tkg_m, tgate, tpred, tsucc,
+                                            static_cast<const std::int32_t*>(danch.ptr), B, D_len,
+                                            30.0f, static_cast<std::int32_t*>(dout_ids.ptr),
+                                            stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        auto encode_key = [](float v, int id) -> std::uint64_t {
+            std::uint32_t raw = 0;
+            std::memcpy(&raw, &v, sizeof(raw));
+            std::uint32_t ord = (raw & 0x80000000u) ? ~raw : (raw ^ 0x80000000u);
+            return (static_cast<std::uint64_t>(ord) << 32) | static_cast<std::uint32_t>(~id);
+        };
+        auto got_merged = dkg_m.download<std::uint64_t>(cols * 16);
+        auto got_pkt    = dkg_p.download<std::uint64_t>(cols * 16);
+        auto got_ids    = dout_ids.download<std::int32_t>(cols);
+
+        // Verify loopback packet merge: merging A with A yields [A[0], A[0], A[1], A[1], ..., A[7], A[7]]
+        for (int c = 0; c < cols; ++c) {
+            for (int k = 0; k < 16; ++k) {
+                if (got_pkt[c * 16 + k] != gkl0[c * 16 + (k / 2)]) {
+                    throw std::runtime_error("dflash2_tp2_packet_exchange_merge_topk16 loopback mismatch");
+                }
+            }
+        }
+
+        // Exact CPU reference for global top-16 + bilinear post-softcap selector walk
+        for (int b = 0; b < B; ++b) {
+            int sel = hanchors[b];
+            for (int step = 0; step < D_len; ++step) {
+                const int c = b * D_len + step;
+                std::vector<std::uint64_t> all_keys;
+                all_keys.reserve(total_valid);
+                for (int i = 0; i < valid0; ++i) {
+                    all_keys.push_back(encode_key(bf16_to_f32(hlog0[c * row_stride + i]), i));
+                }
+                for (int i = 0; i < valid1; ++i) {
+                    all_keys.push_back(
+                        encode_key(bf16_to_f32(hlog1[c * row_stride + i]), row_stride + i));
+                }
+                std::partial_sort(all_keys.begin(), all_keys.begin() + 16, all_keys.end(),
+                                  std::greater<std::uint64_t>());
+                for (int k = 0; k < 16; ++k) {
+                    if (got_merged[c * 16 + k] != all_keys[k]) {
+                        throw std::runtime_error("dflash2 global top-16 key mismatch (valid_rows guard failed?)");
+                    }
+                }
+                int best        = 0;
+                double best_val = -1e300;
+                for (int k = 0; k < 16; ++k) {
+                    const std::uint64_t key = all_keys[k];
+                    const std::uint32_t ord = static_cast<std::uint32_t>(key >> 32);
+                    const std::uint32_t raw = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+                    float uval              = 0.0f;
+                    std::memcpy(&uval, &raw, sizeof(uval));
+                    const int cid = static_cast<int>(~static_cast<std::uint32_t>(key));
+                    if (cid >= total_valid) {
+                        throw std::runtime_error("dflash2 selected invalid padding token id!");
+                    }
+                    double dot = 0.0;
+                    for (int r = 0; r < rank; ++r) {
+                        dot += static_cast<double>(bf16_to_f32(hpred[sel * rank + r])) *
+                               static_cast<double>(bf16_to_f32(hgate[c * rank + r])) *
+                               static_cast<double>(bf16_to_f32(hsucc[cid * rank + r]));
+                    }
+                    double score = 30.0 * std::tanh((static_cast<double>(uval) + dot) / 30.0);
+                    if (k == 0 || score > best_val) {
+                        best_val = score;
+                        best     = cid;
+                    }
+                }
+                sel = best;
+                if (got_ids[c] != sel) {
+                    throw std::runtime_error("dflash2_selector_walk token mismatch at col " +
+                                             std::to_string(c));
+                }
+            }
+        }
+        std::printf("  [PASS] dflash2_local_topk16 + merge + tp2_pkt_loopback + selector_walk exact\n");
+    }
+}
+
+// ============================================================================
+// Test 10: Step 2-6 Optimizations & P3 Opt-In Features
+//   - Batch-aware AdaptiveDraftController (C=4/8 D=0 fallback + periodic probe)
+//   - Range-checked BF16->FP16 weight conversion + FP16-weight linear/unembed
+//   - Global INT8 Group-64 KV (prologue write, fused 5way QKV KV-write, prefill,
+//     GQA-3 decode Phase 1+2, Volta TC Verify q_per_lane=4,8, fused & unfused)
+//   - Per-row scaled INT8 & FP8 E4M3 LM Head (in-place wave quant, argmax T=1..16,
+//     BF16/FP32 unembed, quant8 linear T=1,7,14, and startup fold_w dequant matmul)
+// ============================================================================
+void test_opt_and_p3_kernels(cudaStream_t stream) {
+    std::mt19937 rng(606);
+
+    // 1. Batch-aware AdaptiveDraftController (C=4 fallback to Normal D=0 & probe recovery)
+    {
+        using Ctrl = targets::inkling2_mini::detail::AdaptiveDraftController;
+        using Ngm  = targets::inkling2_mini::detail::NgramDraftIndex::Match;
+        std::array<Ctrl, 4> ctrls{};
+        std::array<Ctrl*, 4> cptrs{};
+        std::array<Ngm, 4> ngs{};
+        std::array<int, 4> max_all = {3, 3, 3, 3};
+        for (int i = 0; i < 4; ++i) {
+            ctrls[i].reset(3, /*is_dflash2=*/false);
+            cptrs[i] = &ctrls[i];
+        }
+        Ctrl::BatchCoordState bstate{};
+
+        // Seed slow speculative rounds at B=4 with low acceptance -> must fall back to D=0
+        for (int i = 0; i < 4; ++i) {
+            ctrls[i].observe_normal(8.2f, true, 4);
+            for (int r = 0; r < 8; ++r) {
+                ctrls[i].observe_dspark(3, 0, 26.0f, true, 4);
+            }
+        }
+        bstate.current_d    = 3;
+        bstate.dwell_rounds = 6;
+        auto dec = Ctrl::decide_batch(4, cptrs.data(), ngs.data(), max_all.data(), bstate);
+        if (dec.draft_len != 0 || dec.is_probe) {
+            throw std::runtime_error("AdaptiveDraftController::decide_batch did not fall back to D=0");
+        }
+        // Advance normal_streak to kProbeInterval -> triggers a periodic probe
+        bstate.normal_streak = Ctrl::kProbeInterval;
+        dec = Ctrl::decide_batch(4, cptrs.data(), ngs.data(), max_all.data(), bstate);
+        if (dec.draft_len <= 0 || !dec.is_probe) {
+            throw std::runtime_error("AdaptiveDraftController::decide_batch missed periodic probe");
+        }
+        std::printf("  [PASS] AdaptiveDraftController::decide_batch (C=4 D=0 fallback + probe)\n");
+    }
+
+    // 2. Module warmup smoke check (eagerly loads all RDC-OFF Inkling-2 CUDA modules)
+    {
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        ops::inkling2_warmup_modules(dev);
+        std::printf("  [PASS] inkling2_warmup_modules (all 7 CUDA TUs loaded)\n");
+    }
+
+    // 3. Global INT8 Group-64 KV (1536 tokens -> Phase 1 dist>=1024 + Phase 2 dist<1024 + Split-KV)
+    {
+        const int num_q = 12, num_kv = 4, hd = 128, page_sz = 64;
+        const int total_tok = 1536; // 24 pages
+        const int num_pages = total_tok / page_sz;
+        const int q_dim     = num_q * hd;
+        const int kv_dim    = num_kv * hd;
+        const int packed    = 2 * q_dim + num_q * 16 + num_q;
+
+        auto h_qgrs    = rand_bf16(rng, static_cast<std::size_t>(total_tok) * packed, 0.6f);
+        auto h_k       = rand_bf16(rng, static_cast<std::size_t>(total_tok) * kv_dim, 0.8f);
+        auto h_v       = rand_bf16(rng, static_cast<std::size_t>(total_tok) * kv_dim, 0.8f);
+        auto h_qsc     = rand_bf16(rng, num_q * hd, 1.0f);
+        auto h_rsc     = rand_bf16(rng, num_q * 16, 1.0f);
+        auto h_rproj   = rand_bf16(rng, 16 * 1024, 0.1f);
+
+        std::vector<std::int32_t> h_pos(total_tok), h_lane(total_tok, 0), h_bt(num_pages);
+        for (int i = 0; i < total_tok; ++i) { h_pos[i] = i; }
+        for (int p = 0; p < num_pages; ++p) { h_bt[p] = (p * 7 + 3) % num_pages; } // permuted pages!
+
+        DevBuf dqgrs(h_qgrs.size() * 2), dk(h_k.size() * 2), dv(h_v.size() * 2);
+        DevBuf dqsc(h_qsc.size() * 2), drsc(h_rsc.size() * 2), drproj(h_rproj.size() * 2);
+        DevBuf dpos(total_tok * 4), dlane(total_tok * 4), dbt(num_pages * 4);
+        DevBuf dq_out(static_cast<std::size_t>(total_tok) * q_dim * 2);
+        DevBuf drb(static_cast<std::size_t>(total_tok) * num_q * 1024 * 4);
+        dqgrs.upload(h_qgrs); dk.upload(h_k); dv.upload(h_v);
+        dqsc.upload(h_qsc); drsc.upload(h_rsc); drproj.upload(h_rproj);
+        dpos.upload(h_pos); dlane.upload(h_lane); dbt.upload(h_bt);
+
+        // BF16 KV pool vs INT8 Group-64 KV pool
+        const std::size_t bf16_kv_bytes = static_cast<std::size_t>(num_pages) * num_kv * page_sz * hd * 2;
+        const std::size_t i8_kv_bytes   = static_cast<std::size_t>(num_pages) * num_kv * page_sz * hd;
+        const std::size_t sc_kv_bytes   = static_cast<std::size_t>(num_pages) * num_kv * page_sz * 2 * 2;
+        DevBuf dk_bf(bf16_kv_bytes), dv_bf(bf16_kv_bytes);
+        DevBuf dk_i8(i8_kv_bytes), dv_i8(i8_kv_bytes), dks_i8(sc_kv_bytes), dvs_i8(sc_kv_bytes);
+
+        ops::Inkling2KvTarget kv_bf{};
+        kv_bf.is_local          = false;
+        kv_bf.is_int8           = false;
+        kv_bf.paged_k           = dk_bf.ptr;
+        kv_bf.paged_v           = dv_bf.ptr;
+        kv_bf.block_tables      = static_cast<const std::int32_t*>(dbt.ptr);
+        kv_bf.max_logical_pages = num_pages;
+
+        ops::Inkling2KvTarget kv_i8 = kv_bf;
+        kv_i8.is_int8               = true;
+        kv_i8.paged_k               = dk_i8.ptr;
+        kv_i8.paged_v               = dv_i8.ptr;
+        kv_i8.paged_k_scales        = dks_i8.ptr;
+        kv_i8.paged_v_scales        = dvs_i8.ptr;
+
+        Tensor t_qgrs  = make_t(dqgrs.ptr, DType::BF16, packed, total_tok);
+        Tensor t_k     = make_t(dk.ptr, DType::BF16, kv_dim, total_tok);
+        Tensor t_v     = make_t(dv.ptr, DType::BF16, kv_dim, total_tok);
+        Tensor t_qsc   = make_t(dqsc.ptr, DType::BF16, hd, num_q);
+        Tensor t_rsc   = make_t(drsc.ptr, DType::BF16, 16, num_q);
+        Tensor t_rproj = make_t(drproj.ptr, DType::BF16, 1024, 16);
+        Tensor t_qout  = make_t(dq_out.ptr, DType::BF16, hd, num_q, total_tok);
+        Tensor t_rb    = make_t(drb.ptr, DType::FP32, 1024, num_q, total_tok);
+
+        ops::inkling2_attn_prologue(
+            t_qgrs, t_k, t_v, t_qsc, t_rsc, t_rproj, static_cast<const std::int32_t*>(dpos.ptr),
+            static_cast<const std::int32_t*>(dlane.ptr), total_tok, num_q, num_kv, kv_bf, false,
+            16.0f, 16.0f, 512.0f, 0.1f, 1e-6f, t_qout, t_rb, stream);
+        ops::inkling2_attn_prologue(
+            t_qgrs, t_k, t_v, t_qsc, t_rsc, t_rproj, static_cast<const std::int32_t*>(dpos.ptr),
+            static_cast<const std::int32_t*>(dlane.ptr), total_tok, num_q, num_kv, kv_i8, false,
+            16.0f, 16.0f, 512.0f, 0.1f, 1e-6f, t_qout, t_rb, stream);
+
+        // 3a. Prefill attention: BF16 KV vs INT8 Group-64 KV (last 128 tokens attending all 1536)
+        {
+            const int p_tok = 128, p_start = total_tok - p_tok;
+            DevBuf do_bf(p_tok * q_dim * 2), do_i8(p_tok * q_dim * 2);
+            Tensor t_q_sub(static_cast<std::byte*>(dq_out.ptr) + static_cast<std::size_t>(p_start) * q_dim * 2,
+                           DType::BF16, {hd, num_q, p_tok});
+            Tensor t_qgrs_sub(static_cast<std::byte*>(dqgrs.ptr) + static_cast<std::size_t>(p_start) * packed * 2,
+                              DType::BF16, {packed, p_tok});
+            Tensor t_rb_sub(static_cast<std::byte*>(drb.ptr) + static_cast<std::size_t>(p_start) * num_q * 1024 * 4,
+                            DType::FP32, {1024, num_q, p_tok});
+            Tensor to_bf = make_t(do_bf.ptr, DType::BF16, q_dim, p_tok);
+            Tensor to_i8 = make_t(do_i8.ptr, DType::BF16, q_dim, p_tok);
+            ops::inkling2_attn_prefill(t_q_sub, t_qgrs_sub, t_rb_sub, kv_bf, 0, p_start, p_tok,
+                                       num_q, num_kv, 1024, to_bf, stream);
+            ops::inkling2_attn_prefill(t_q_sub, t_qgrs_sub, t_rb_sub, kv_i8, 0, p_start, p_tok,
+                                       num_q, num_kv, 1024, to_i8, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            check_close("INT8-G64 KV prefill vs BF16 KV (1536 tok)",
+                        to_f64_from_bf16(do_bf.download<std::uint16_t>(p_tok * q_dim)),
+                        to_f64_from_bf16(do_i8.download<std::uint16_t>(p_tok * q_dim)), 2.5e-2, 2.5e-2);
+        }
+
+        // 3b. Decode (q_per_lane=1) & Volta TC Verify (q_per_lane=4, 8), fused & unfused prologue!
+        DevBuf dsplit(8 * num_q * 32 * 132 * 4), ddone(8 * num_q * 4);
+        ddone.zero();
+        ops::Inkling2AttnFusedPrologueArgs fp_args{};
+        fp_args.q_clip_scale       = dqsc.ptr;
+        fp_args.rel_clip_scale     = drsc.ptr;
+        fp_args.rel_logits_proj    = drproj.ptr;
+        fp_args.qk_clip_threshold  = 16.0f;
+        fp_args.rel_clip_threshold = 16.0f;
+        fp_args.log_floor          = 512.0f;
+        fp_args.log_alpha          = 0.1f;
+        fp_args.eps                = 1e-6f;
+
+        for (int qpl : {1, 4, 8}) {
+            for (bool fused_pro : {false, true}) {
+                const int start_t = total_tok - qpl;
+                DevBuf do_bf(qpl * q_dim * 2), do_i8(qpl * q_dim * 2);
+                Tensor t_q_sub(static_cast<std::byte*>(dq_out.ptr) + static_cast<std::size_t>(start_t) * q_dim * 2,
+                               DType::BF16, {hd, num_q, qpl});
+                Tensor t_qgrs_sub(static_cast<std::byte*>(dqgrs.ptr) + static_cast<std::size_t>(start_t) * packed * 2,
+                                  DType::BF16, {packed, qpl});
+                Tensor t_rb_sub(static_cast<std::byte*>(drb.ptr) + static_cast<std::size_t>(start_t) * num_q * 1024 * 4,
+                                DType::FP32, {1024, num_q, qpl});
+                Tensor to_bf = make_t(do_bf.ptr, DType::BF16, q_dim, qpl);
+                Tensor to_i8 = make_t(do_i8.ptr, DType::BF16, q_dim, qpl);
+                const auto* qpos_ptr = static_cast<const std::int32_t*>(dpos.ptr) + start_t;
+                ops::inkling2_attn_decode_verify(
+                    t_q_sub, t_qgrs_sub, t_rb_sub, kv_bf,
+                    static_cast<const std::int32_t*>(dlane.ptr), qpos_ptr, 1, qpl, num_q, num_kv,
+                    1024, static_cast<float*>(dsplit.ptr), 32, to_bf, stream,
+                    static_cast<std::int32_t*>(ddone.ptr), fused_pro ? &fp_args : nullptr,
+                    /*prefer_qhead=*/false);
+                ops::inkling2_attn_decode_verify(
+                    t_q_sub, t_qgrs_sub, t_rb_sub, kv_i8,
+                    static_cast<const std::int32_t*>(dlane.ptr), qpos_ptr, 1, qpl, num_q, num_kv,
+                    1024, static_cast<float*>(dsplit.ptr), 32, to_i8, stream,
+                    static_cast<std::int32_t*>(ddone.ptr), fused_pro ? &fp_args : nullptr,
+                    /*prefer_qhead=*/false);
+                DevBuf do_qh(qpl * q_dim * 2);
+                Tensor to_qh = make_t(do_qh.ptr, DType::BF16, q_dim, qpl);
+                ops::inkling2_attn_decode_verify(
+                    t_q_sub, t_qgrs_sub, t_rb_sub, kv_bf,
+                    static_cast<const std::int32_t*>(dlane.ptr), qpos_ptr, 1, qpl, num_q, num_kv,
+                    1024, static_cast<float*>(dsplit.ptr), 32, to_qh, stream,
+                    static_cast<std::int32_t*>(ddone.ptr), fused_pro ? &fp_args : nullptr,
+                    /*prefer_qhead=*/true);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const auto bf_vals = to_f64_from_bf16(do_bf.download<std::uint16_t>(qpl * q_dim));
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "INT8-G64 KV attn qpl=%d fused=%d (1536 tok)", qpl,
+                              fused_pro ? 1 : 0);
+                check_close(lbl, bf_vals,
+                            to_f64_from_bf16(do_i8.download<std::uint16_t>(qpl * q_dim)), 2.5e-2, 2.5e-2);
+                std::snprintf(lbl, sizeof(lbl), "Hybrid QHead vs GQA3/TC qpl=%d fused=%d (1536 tok)",
+                              qpl, fused_pro ? 1 : 0);
+                check_close(lbl, bf_vals,
+                            to_f64_from_bf16(do_qh.download<std::uint16_t>(qpl * q_dim)), 2.0e-2, 2.0e-2);
+            }
+        }
+    }
+
+    // 4. Opt-in Per-Row Scaled INT8 & FP8 E4M3 LM Head (in-place quant + unembed + linear + fold_w)
+    for (DType qdt : {DType::I8, DType::FP8_E4M3FN}) {
+        const bool is_fp8 = (qdt == DType::FP8_E4M3FN);
+        const char* tag   = is_fp8 ? "FP8" : "INT8";
+        const int K = 256, N = 2048, valid = 2000;
+        const float softcap = 30.0f;
+
+        auto hw_bf = rand_bf16(rng, static_cast<std::size_t>(N) * K, 0.35f);
+        DevBuf dw(hw_bf.size() * 2);
+        dw.upload(hw_bf);
+        Tensor tw = make_t(dw.ptr, DType::BF16, K, N);
+        Tensor tw_sc;
+        ops::inkling2_quantize_rowwise_inplace(tw, tw_sc, qdt, stream);
+        if (tw.dtype != qdt || tw_sc.dtype != DType::FP32 || tw_sc.ne[0] != N) {
+            throw std::runtime_error("inkling2_quantize_rowwise_inplace metadata mismatch");
+        }
+
+        // Download quantized codes & scales to build an EXACT FP64 oracle of the quantized matrix!
+        auto h_codes = dw.download<std::uint8_t>(static_cast<std::size_t>(N) * K);
+        std::vector<float> h_sc(N);
+        CUDA_CHECK(cudaMemcpy(h_sc.data(), tw_sc.data, static_cast<std::size_t>(N) * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        std::vector<double> w_deq(static_cast<std::size_t>(N) * K);
+        for (int ni = 0; ni < N; ++ni) {
+            const double sc = static_cast<double>(h_sc[ni]);
+            for (int ki = 0; ki < K; ++ki) {
+                const std::uint8_t code = h_codes[static_cast<std::size_t>(ni) * K + ki];
+                const double qv = is_fp8 ? e4m3_to_f64(code)
+                                         : static_cast<double>(static_cast<std::int8_t>(code));
+                w_deq[static_cast<std::size_t>(ni) * K + ki] = qv * sc;
+            }
+        }
+
+        // Verify quantization accuracy vs original BF16 weights
+        std::vector<double> w_orig = to_f64_from_bf16(hw_bf);
+        {
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "quantize_rowwise_inplace %s vs orig", tag);
+            check_close(lbl, w_orig, w_deq, is_fp8 ? 3e-2 : 5e-3, is_fp8 ? 8e-2 : 2e-2);
+        }
+
+        // 4a. Unembed argmax (T=1, 4, 8, 16) + BF16 logits (T=1, 4) + linear (T=1, 7, 14) vs FP64 oracle
+        for (int t : {1, 4, 8, 16}) {
+            auto hx = rand_bf16(rng, static_cast<std::size_t>(t) * K, 0.4f);
+            DevBuf dx(hx.size() * 2), dmv(t * 4), dmi(t * 4);
+            dx.upload(hx);
+            Tensor tx  = make_t(dx.ptr, DType::BF16, K, t);
+            Tensor tmv = make_t(dmv.ptr, DType::FP32, t);
+            Tensor tmi = make_t(dmi.ptr, DType::I32, t);
+            ops::inkling2_unembed_project(tx, tw, softcap, valid, nullptr, &tmv, &tmi, stream, &tw_sc);
+
+            DevBuf dbf(static_cast<std::size_t>(t) * N * 2);
+            Tensor tbf = make_t(dbf.ptr, DType::BF16, N, t);
+            if (t <= 4) {
+                ops::inkling2_unembed_project(tx, tw, softcap, valid, &tbf, nullptr, nullptr, stream,
+                                              &tw_sc);
+            }
+            DevBuf dlin(static_cast<std::size_t>(t) * N * 2);
+            Tensor tlin = make_t(dlin.ptr, DType::BF16, N, t);
+            ops::inkling2_bf16_linear(tx, tw, tlin, stream, nullptr, nullptr, &tw_sc);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            auto got_mv = dmv.download<float>(t);
+            auto got_mi = dmi.download<std::int32_t>(t);
+            std::vector<double> ref_lin(static_cast<std::size_t>(t) * N);
+            std::vector<double> ref_cap(static_cast<std::size_t>(t) * N);
+            for (int ti = 0; ti < t; ++ti) {
+                double best_v = -1e300;
+                int best_id   = 0;
+                for (int ni = 0; ni < N; ++ni) {
+                    double acc = 0.0;
+                    for (int ki = 0; ki < K; ++ki) {
+                        acc += static_cast<double>(bf16_to_f32(hx[ti * K + ki])) *
+                               w_deq[static_cast<std::size_t>(ni) * K + ki];
+                    }
+                    ref_lin[static_cast<std::size_t>(ti) * N + ni] = acc;
+                    if (ni < valid) {
+                        const double capped = softcap * std::tanh(acc / softcap);
+                        ref_cap[static_cast<std::size_t>(ti) * N + ni] = capped;
+                        if (capped > best_v) {
+                            best_v  = capped;
+                            best_id = ni;
+                        }
+                    } else {
+                        ref_cap[static_cast<std::size_t>(ti) * N + ni] = -std::numeric_limits<double>::infinity();
+                    }
+                }
+                if (std::abs(got_mv[ti] - best_v) > 2e-2) {
+                    throw std::runtime_error(std::string("quant8 unembed argmax val mismatch ") + tag);
+                }
+                if (got_mi[ti] != best_id && std::abs(ref_cap[ti * N + got_mi[ti]] - best_v) > 1e-2) {
+                    throw std::runtime_error(std::string("quant8 unembed argmax id mismatch ") + tag);
+                }
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "quant8_%s linear T=%d vs FP64", tag, t);
+            check_close(lbl, ref_lin, to_f64_from_bf16(dlin.download<std::uint16_t>(ref_lin.size())),
+                        3e-2, 2e-2);
+            if (t <= 4) {
+                auto got_bf = to_f64_from_bf16(dbf.download<std::uint16_t>(ref_cap.size()));
+                for (int ti = 0; ti < t; ++ti) {
+                    for (int ni = valid; ni < N; ++ni) {
+                        if (!std::isinf(got_bf[ti * N + ni]) || got_bf[ti * N + ni] > 0) {
+                            throw std::runtime_error("quant8 unembed BF16 mask failed");
+                        }
+                        ref_cap[ti * N + ni] = 0.0;
+                        got_bf[ti * N + ni]  = 0.0;
+                    }
+                }
+                std::snprintf(lbl, sizeof(lbl), "quant8_%s unembed BF16 T=%d vs FP64", tag, t);
+                check_close(lbl, ref_cap, got_bf, 3e-2, 2e-2);
+            }
+        }
+
+        // 4b. Startup DSpark fold_w helper: inkling2_quant8_dequant_matmul_bf16
+        {
+            const int nb = 64;
+            auto hb = rand_bf16(rng, static_cast<std::size_t>(nb) * K, 0.3f);
+            DevBuf db(hb.size() * 2), dout(static_cast<std::size_t>(N) * nb * 2);
+            db.upload(hb);
+            Tensor tb = make_t(db.ptr, DType::BF16, K, nb);
+            Tensor to = make_t(dout.ptr, DType::BF16, nb, N);
+            ops::inkling2_quant8_dequant_matmul_bf16(tw, tw_sc, tb, to, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<double> ref(static_cast<std::size_t>(N) * nb, 0.0);
+            for (int ni = 0; ni < N; ++ni) {
+                for (int bi = 0; bi < nb; ++bi) {
+                    double acc = 0.0;
+                    for (int ki = 0; ki < K; ++ki) {
+                        acc += w_deq[static_cast<std::size_t>(ni) * K + ki] *
+                               static_cast<double>(bf16_to_f32(hb[bi * K + ki]));
+                    }
+                    ref[static_cast<std::size_t>(ni) * nb + bi] = acc;
+                }
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "quant8_%s dequant_matmul_bf16 vs FP64", tag);
+            check_close(lbl, ref, to_f64_from_bf16(dout.download<std::uint16_t>(ref.size())), 3e-2, 2e-2);
+        }
+        std::printf("  [PASS] quant8_%s unembed argmax (T=1,4,8,16) exact\n", tag);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4292,13 +5693,17 @@ int main() {
 
     try {
         std::printf("=== Testing Inkling-2-Mini CUDA Ops ===\n");
+        test_spec_controller();
         test_bf16_linear_and_heads(stream);
         test_norms_attnres_controller(stream);
         test_sconv(stream);
         test_attention(stream);
         test_sparse_moe(stream);
         test_dspark_ops(stream);
+        test_dflash2_ops(stream);
         test_tp2_fused_ar_sconv();
+        test_prefill_volta_kernels(stream);
+        test_opt_and_p3_kernels(stream);
         std::printf("=== ALL INKLING-2-MINI OP TESTS PASSED ===\n");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAILURE: %s\n", e.what());

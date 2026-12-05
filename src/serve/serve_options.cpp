@@ -106,6 +106,15 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
     return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(value));
 }
 
+OutputHeadStorage parse_lm_head_dtype(const char* text) {
+    const std::string_view v(text);
+    if (v == "native") { return OutputHeadStorage::Native; }
+    if (v == "int8") { return OutputHeadStorage::Int8Rowwise; }
+    if (v == "fp8") { return OutputHeadStorage::Fp8E4M3Rowwise; }
+    throw std::invalid_argument("invalid --lm-head-dtype: " + std::string(v) +
+                                " (expected native|int8|fp8)");
+}
+
 } // namespace
 
 std::string serve_usage_text(const char* argv0) {
@@ -121,7 +130,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--media-preprocess-threads N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] "
+           "[--kv-dtype bf16|int8] [--lm-head-dtype native|int8|fp8] [--spec mtp|dflash --draft-tokens N] "
            "[--ram-kv-window N] [--ram-kv-budget-bytes N] "
            "[--default-max-tokens N] [--max-output-tokens N] "
            "[--vision] [--vision-device gpu|cpu] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
@@ -339,6 +348,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                                             "storage-device");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+        } else if (arg == "--lm-head-dtype") {
+            options.output_head = parse_lm_head_dtype(require_value("--lm-head-dtype"));
         } else if (arg == "--spec") {
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));

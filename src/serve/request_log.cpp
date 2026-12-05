@@ -95,6 +95,18 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
     return storage == ninfer::KvCacheStorage::BFloat16 ? "bf16" : "int8-group64";
 }
 
+const char* output_head_name(ninfer::OutputHeadStorage storage) {
+    switch (storage) {
+    case ninfer::OutputHeadStorage::Native:
+        return "native";
+    case ninfer::OutputHeadStorage::Int8Rowwise:
+        return "int8-rowwise";
+    case ninfer::OutputHeadStorage::Fp8E4M3Rowwise:
+        return "fp8-e4m3-rowwise";
+    }
+    return "unknown";
+}
+
 const char* kv_capacity_mode_name(ninfer::KvCapacityMode mode) {
     return mode == ninfer::KvCapacityMode::Automatic ? "auto" : "explicit";
 }
@@ -502,6 +514,7 @@ std::string format_server_start_json(
           {"prefill_decode_rounds", options.prefill_decode_rounds},
           {"log_stats_interval_ms", options.log_stats_interval_ms},
           {"kv_cache", kv_cache_name(options.kv_cache)},
+          {"output_head", output_head_name(options.output_head)},
           {"vision", options.enable_vision},
           {"vision_device", options.vision_device == VisionDevice::Cpu ? "cpu" : "gpu"},
           {"vision_max_tokens", std::min(options.max_context, options.vision_max_tokens)},

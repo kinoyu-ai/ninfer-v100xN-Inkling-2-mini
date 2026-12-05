@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 #include "targets/inkling2_mini/impl/config.h"
 #include <ninfer/targets/inkling2_mini/frontend.h>
+#include <ninfer/targets/inkling2_mini/runtime.h>
 
 #include <array>
 #include <cstdint>
@@ -95,6 +96,34 @@ struct MtpModelView {
     Tensor markov_hidden_out_bias;   // BF16 [2304]
 };
 
+struct DFlashLayerWeights {
+    Tensor input_norm;          // BF16 [2304]
+    Tensor post_attention_norm; // BF16 [2304]
+    Tensor q_proj;              // BF16 [2304, 4096/tp]
+    Tensor kv_proj;             // BF16 [2304, 2048/tp]
+    Tensor q_norm;              // BF16 [128]
+    Tensor k_norm;              // BF16 [128]
+    Tensor o_proj;              // BF16 [4096/tp, 2304]
+    Tensor attn_conv_base;      // BF16 [2304, 2, 2] (inner=H, tap, side)
+    Tensor attn_conv_proj;      // BF16 [2304, 576]
+    Tensor gate_up;             // BF16 [2304, 13824/tp]
+    Tensor down_proj;           // BF16 [6912/tp, 2304]
+    Tensor mlp_conv_base;       // BF16 [2304, 2, 2]
+    Tensor mlp_conv_proj;       // BF16 [2304, 576]
+};
+
+struct DFlashModelView {
+    bool present = false;
+    Tensor fc;          // BF16 [9216, 2304]
+    Tensor hidden_norm; // BF16 [2304]
+    Tensor final_norm;  // BF16 [2304]
+    std::array<DFlashLayerWeights, kDFlashNumLayers> layers{};
+
+    Tensor selector_hidden_proj;  // BF16 [2304, 256]
+    Tensor selector_pred_codebook;// BF16 [256, 201024]
+    Tensor selector_succ_codebook;// BF16 [256, 201024]
+};
+
 struct RankModelView {
     int rank                = 0;
     int tp                  = 1;
@@ -108,7 +137,8 @@ struct RankModelView {
     Tensor embed;                // BF16 [2304, vocab_rows]
     Tensor embed_norm;           // BF16 [2304]
     Tensor final_norm;           // BF16 [2304]
-    Tensor output_head;          // BF16 [2304, vocab_rows]
+    Tensor output_head;          // BF16 or row-scaled I8/FP8_E4M3FN [2304, vocab_rows]
+    Tensor output_head_scales;   // Optional FP32 [vocab_rows] when output_head is I8/FP8_E4M3FN
     Tensor attn_res_out_query;   // FP32 [2304]
     Tensor cross_pass_queries;   // FP32 [2304, 24]
     Tensor cross_pass_kv_queries;// FP32 [2304, 24]
@@ -118,13 +148,15 @@ struct RankModelView {
 
     std::array<LayerWeights, kNumPhysLayers> layers{};
     MtpModelView mtp;
+    DFlashModelView dflash;
 };
 
 struct LoadedModelData {
     artifact::MaterializedArtifact materialized;
     FrontendResources frontend;
-    int tp                  = 1;
-    bool mtp_enabled        = false;
+    int tp                     = 1;
+    SpecMode spec_mode         = SpecMode::None;
+    bool mtp_enabled           = false; // true iff spec_mode != SpecMode::None
     std::uint32_t draft_tokens = 0;
     std::array<RankModelView, 2> ranks{};
 

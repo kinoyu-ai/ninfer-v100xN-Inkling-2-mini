@@ -102,6 +102,14 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
 
+OutputHeadStorage parse_output_head(std::string_view text) {
+    if (text == "native") { return OutputHeadStorage::Native; }
+    if (text == "int8") { return OutputHeadStorage::Int8Rowwise; }
+    if (text == "fp8") { return OutputHeadStorage::Fp8E4M3Rowwise; }
+    throw std::invalid_argument("invalid lm-head-dtype: " + std::string(text) +
+                                " (expected native|int8|fp8)");
+}
+
 KvCapacityPolicy parse_kv_capacity(const char* text) {
     if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
@@ -122,7 +130,7 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--rope native|yarn] [--yarn-factor F] [--yarn-origin O]\n"
            "       [--device N] [--tp 1|2|4] [--pp 1|2] [--pipeline-chunks 1..8] [--devices N,...] [--storage-device N]\n"
-           "       [--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N]\n"
+           "       [--kv-dtype bf16|int8] [--lm-head-dtype native|int8|fp8] [--spec mtp|dflash --draft-tokens N]\n"
            "       [--ram-kv-window N] [--ram-kv-budget-bytes N]\n"
            "       [--lm-head-draft]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -243,6 +251,8 @@ Options parse_options(int argc, char** argv) {
             options.storage_device = parse_device(value(arg));
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
+        } else if (arg == "--lm-head-dtype") {
+            options.output_head = parse_output_head(value(arg));
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {

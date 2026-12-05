@@ -1,10 +1,15 @@
 #include "targets/inkling2_mini/impl/artifact/bindings.h"
 
 #include "artifact/typed_binding.h"
+#include "core/device.h"
+#include "ninfer/ops/inkling2.h"
+
+#include <cuda_runtime_api.h>
 
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer::targets::inkling2_mini::detail {
 namespace {
@@ -94,6 +99,35 @@ ShardPlacement resolve_tp2_shard(std::string_view name) {
         if (name.ends_with("/mlp/down")) { return split_cols_half(9216); }
     }
 
+    // Inkling-2-Mini-DFlash2 layers
+    if (name.starts_with("dflash/")) {
+        if (name.ends_with("/attention/q")) {
+            return split_rows_half(kDFlashNumQHeads * kDFlashHeadDim); // 4096 -> 2048 / rank
+        }
+        if (name.ends_with("/attention/kv")) {
+            // [K(1024), V(1024)] = 2048 -> [K(512), V(512)] = 1024 / rank
+            ShardPlacement p;
+            p.axis             = ShardAxis::Rows;
+            p.device_ranges[0] = {{0, 512}, {1024, 512}};
+            p.device_ranges[1] = {{512, 512}, {1536, 512}};
+            return p;
+        }
+        if (name.ends_with("/attention/o")) {
+            return split_cols_half(kDFlashNumQHeads * kDFlashHeadDim); // 4096 -> 2048 / rank
+        }
+        if (name.ends_with("/mlp/gate_up")) {
+            // [gate(6912), up(6912)] = 13824 -> [gate(3456), up(3456)] = 6912 / rank
+            ShardPlacement p;
+            p.axis             = ShardAxis::Rows;
+            p.device_ranges[0] = {{0, 3456}, {6912, 3456}};
+            p.device_ranges[1] = {{3456, 3456}, {10368, 3456}};
+            return p;
+        }
+        if (name.ends_with("/mlp/down")) {
+            return split_cols_half(kDFlashInterSize); // 6912 -> 3456 / rank
+        }
+    }
+
     return ShardPlacement{}; // Replicated
 }
 
@@ -121,18 +155,32 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, const EngineOptions& op
         throw std::invalid_argument("inkling2-mini uses relative attention bias and does not use --rope yarn");
     }
 
-    const bool want_mtp = (options.speculative.backend != SpeculativeBackend::None);
+    SpecMode spec_mode         = SpecMode::None;
     std::uint32_t draft_tokens = 0;
-    if (want_mtp) {
+    if (options.speculative.backend != SpeculativeBackend::None) {
         draft_tokens = options.speculative.draft_tokens;
         if (draft_tokens == 0 || draft_tokens > 7) {
             throw std::invalid_argument(
-                "inkling2-mini DSpark speculative decoding supports --draft-tokens in [1, 7]");
+                "inkling2-mini speculative decoding supports --draft-tokens in [1, 7]");
         }
-        if (!binder.has_tensor("mtp/fuse_weight")) {
-            throw std::invalid_argument(
-                "speculative decoding requested, but this inkling2-mini .ninfer artifact does not "
-                "include the DSpark MTP package");
+        if (options.speculative.backend == SpeculativeBackend::DFlash) {
+            if (binder.has_tensor("dflash/fc")) {
+                spec_mode = SpecMode::DFlash2;
+            } else if (binder.has_tensor("mtp/fuse_weight")) {
+                // Legacy containers without --dflash2-dir keep DSpark-7 under --spec dflash.
+                spec_mode = SpecMode::DSpark;
+            } else {
+                throw std::invalid_argument(
+                    "--spec dflash requested, but this inkling2-mini .ninfer artifact includes "
+                    "neither a DFlash2 package (dflash/*) nor a DSpark MTP package (mtp/*)");
+            }
+        } else {
+            if (!binder.has_tensor("mtp/fuse_weight")) {
+                throw std::invalid_argument(
+                    "--spec mtp requested, but this inkling2-mini .ninfer artifact does not "
+                    "include the DSpark MTP package");
+            }
+            spec_mode = SpecMode::DSpark;
         }
     }
 
@@ -236,7 +284,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, const EngineOptions& op
         }
     }
 
-    if (want_mtp) {
+    if (spec_mode == SpecMode::DSpark) {
         b.mtp.bound       = true;
         b.mtp.fuse_weight = artifact::bind_device_tensor(binder, "mtp/fuse_weight", NumericFormat::BF16, {4, 4});
         b.mtp.mask_embed  = artifact::bind_device_tensor(binder, "mtp/mask_embed", NumericFormat::BF16, {kHiddenSize});
@@ -262,29 +310,60 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, const EngineOptions& op
         b.mtp.markov_rnn_proj_bias     = artifact::bind_device_tensor(binder, "mtp/markov/rnn_proj_bias", NumericFormat::BF16, {3 * kMtpMarkovRank});
         b.mtp.markov_hidden_out_weight = artifact::bind_device_tensor(binder, "mtp/markov/hidden_out_weight", NumericFormat::BF16, {kHiddenSize, kMtpMarkovRank});
         b.mtp.markov_hidden_out_bias   = artifact::bind_device_tensor(binder, "mtp/markov/hidden_out_bias", NumericFormat::BF16, {kHiddenSize});
+        binder.validate_unconsumed_matching("dflash/");
+    } else if (spec_mode == SpecMode::DFlash2) {
+        b.dflash.bound       = true;
+        b.dflash.fc          = artifact::bind_device_tensor(binder, "dflash/fc", NumericFormat::BF16, {kHiddenSize, 4 * kHiddenSize});
+        b.dflash.hidden_norm = artifact::bind_device_tensor(binder, "dflash/hidden_norm", NumericFormat::BF16, {kHiddenSize});
+        b.dflash.final_norm  = artifact::bind_device_tensor(binder, "dflash/norm", NumericFormat::BF16, {kHiddenSize});
+        for (std::int32_t li = 0; li < kDFlashNumLayers; ++li) {
+            const std::string dp = "dflash/layers/" + std::to_string(li) + "/";
+            auto& dl             = b.dflash.layers[static_cast<std::size_t>(li)];
+            dl.input_norm          = artifact::bind_device_tensor(binder, dp + "input_norm", NumericFormat::BF16, {kHiddenSize});
+            dl.post_attention_norm = artifact::bind_device_tensor(binder, dp + "post_attention_norm", NumericFormat::BF16, {kHiddenSize});
+            dl.q_proj              = artifact::bind_device_tensor(binder, dp + "attention/q", NumericFormat::BF16, {kDFlashNumQHeads * kDFlashHeadDim, kHiddenSize});
+            dl.kv_proj             = artifact::bind_device_tensor(binder, dp + "attention/kv", NumericFormat::BF16, {2 * kDFlashNumKVHeads * kDFlashHeadDim, kHiddenSize});
+            dl.q_norm              = artifact::bind_device_tensor(binder, dp + "attention/q_norm", NumericFormat::BF16, {kDFlashHeadDim});
+            dl.k_norm              = artifact::bind_device_tensor(binder, dp + "attention/k_norm", NumericFormat::BF16, {kDFlashHeadDim});
+            dl.o_proj              = artifact::bind_device_tensor(binder, dp + "attention/o", NumericFormat::BF16, {kHiddenSize, kDFlashNumQHeads * kDFlashHeadDim});
+            dl.attn_conv_base      = artifact::bind_device_tensor(binder, dp + "attention_conv/base_kernel", NumericFormat::BF16, {2, kDFlashConvKernelSize, kHiddenSize});
+            dl.attn_conv_proj      = artifact::bind_device_tensor(binder, dp + "attention_conv/kernel_proj", NumericFormat::BF16, {kDFlashConvProjRows, kHiddenSize});
+            dl.gate_up             = artifact::bind_device_tensor(binder, dp + "mlp/gate_up", NumericFormat::BF16, {2 * kDFlashInterSize, kHiddenSize});
+            dl.down_proj           = artifact::bind_device_tensor(binder, dp + "mlp/down", NumericFormat::BF16, {kHiddenSize, kDFlashInterSize});
+            dl.mlp_conv_base       = artifact::bind_device_tensor(binder, dp + "mlp_conv/base_kernel", NumericFormat::BF16, {2, kDFlashConvKernelSize, kHiddenSize});
+            dl.mlp_conv_proj       = artifact::bind_device_tensor(binder, dp + "mlp_conv/kernel_proj", NumericFormat::BF16, {kDFlashConvProjRows, kHiddenSize});
+        }
+        b.dflash.selector_hidden_proj   = artifact::bind_device_tensor(binder, "dflash/selector/hidden_proj", NumericFormat::BF16, {kDFlashSelectorRank, kHiddenSize});
+        b.dflash.selector_pred_codebook = artifact::bind_device_tensor(binder, "dflash/selector/predecessor_codebook", NumericFormat::BF16, {kPaddedVocabSize, kDFlashSelectorRank});
+        b.dflash.selector_succ_codebook = artifact::bind_device_tensor(binder, "dflash/selector/successor_codebook", NumericFormat::BF16, {kPaddedVocabSize, kDFlashSelectorRank});
+        binder.validate_unconsumed_matching("mtp/");
     } else {
         binder.validate_unconsumed_matching("mtp/");
+        binder.validate_unconsumed_matching("dflash/");
     }
 
     return ArtifactLoadPlan{
         .bindings        = b,
         .materialization = binder.finish(),
         .tp              = options.tp,
-        .mtp_enabled     = want_mtp,
+        .spec_mode       = spec_mode,
         .draft_tokens    = draft_tokens,
+        .output_head     = options.output_head,
     };
 }
 
 LoadedModelData materialize_model(const ArtifactBindings& b,
                                   artifact::MaterializedArtifact&& materialized, int tp,
-                                  bool mtp_enabled, std::uint32_t draft_tokens) {
+                                  SpecMode spec_mode, std::uint32_t draft_tokens,
+                                  OutputHeadStorage output_head) {
     LoadedModelData out;
     out.frontend.tokenizer_json         = take_host_string(materialized, b.res_tokenizer_json);
     out.frontend.tokenizer_config_json  = take_host_string(materialized, b.res_tokenizer_config_json);
     out.frontend.chat_template_jinja    = take_host_string(materialized, b.res_chat_template_jinja);
     out.frontend.generation_config_json = take_host_string(materialized, b.res_generation_config_json);
     out.tp                              = tp;
-    out.mtp_enabled                     = mtp_enabled;
+    out.spec_mode                       = spec_mode;
+    out.mtp_enabled                     = (spec_mode != SpecMode::None);
     out.draft_tokens                    = draft_tokens;
 
     const std::int32_t vocab_rows   = kPaddedVocabSize / tp;
@@ -414,7 +493,7 @@ LoadedModelData materialize_model(const ArtifactBindings& b,
             }
         }
 
-        if (mtp_enabled && b.mtp.bound) {
+        if (spec_mode == SpecMode::DSpark && b.mtp.bound) {
             rv.mtp.present     = true;
             rv.mtp.fuse_weight = mt(b.mtp.fuse_weight, NumericFormat::BF16, {4, 4});
             rv.mtp.mask_embed  = mt(b.mtp.mask_embed, NumericFormat::BF16, {kHiddenSize});
@@ -440,6 +519,50 @@ LoadedModelData materialize_model(const ArtifactBindings& b,
             rv.mtp.markov_rnn_proj_bias     = mt(b.mtp.markov_rnn_proj_bias, NumericFormat::BF16, {3 * kMtpMarkovRank});
             rv.mtp.markov_hidden_out_weight = mt(b.mtp.markov_hidden_out_weight, NumericFormat::BF16, {kMtpMarkovRank, kHiddenSize});
             rv.mtp.markov_hidden_out_bias   = mt(b.mtp.markov_hidden_out_bias, NumericFormat::BF16, {kHiddenSize});
+        }
+
+        if (spec_mode == SpecMode::DFlash2 && b.dflash.bound) {
+            rv.dflash.present     = true;
+            rv.dflash.fc          = mt(b.dflash.fc, NumericFormat::BF16, {4 * kHiddenSize, kHiddenSize});
+            rv.dflash.hidden_norm = mt(b.dflash.hidden_norm, NumericFormat::BF16, {kHiddenSize});
+            rv.dflash.final_norm  = mt(b.dflash.final_norm, NumericFormat::BF16, {kHiddenSize});
+            const std::int32_t df_q_dim  = (kDFlashNumQHeads * kDFlashHeadDim) / tp;
+            const std::int32_t df_kv_dim = (kDFlashNumKVHeads * kDFlashHeadDim) / tp;
+            for (std::int32_t li = 0; li < kDFlashNumLayers; ++li) {
+                const auto& dl = b.dflash.layers[static_cast<std::size_t>(li)];
+                auto& dw       = rv.dflash.layers[static_cast<std::size_t>(li)];
+                dw.input_norm          = mt(dl.input_norm, NumericFormat::BF16, {kHiddenSize});
+                dw.post_attention_norm = mt(dl.post_attention_norm, NumericFormat::BF16, {kHiddenSize});
+                dw.q_proj              = mt(dl.q_proj, NumericFormat::BF16, {kHiddenSize, df_q_dim});
+                dw.kv_proj             = mt(dl.kv_proj, NumericFormat::BF16, {kHiddenSize, 2 * df_kv_dim});
+                dw.q_norm              = mt(dl.q_norm, NumericFormat::BF16, {kDFlashHeadDim});
+                dw.k_norm              = mt(dl.k_norm, NumericFormat::BF16, {kDFlashHeadDim});
+                dw.o_proj              = mt(dl.o_proj, NumericFormat::BF16, {df_q_dim, kHiddenSize});
+                dw.attn_conv_base      = mt(dl.attn_conv_base, NumericFormat::BF16, {kHiddenSize, kDFlashConvKernelSize, 2});
+                dw.attn_conv_proj      = mt(dl.attn_conv_proj, NumericFormat::BF16, {kHiddenSize, kDFlashConvProjRows});
+                dw.gate_up             = mt(dl.gate_up, NumericFormat::BF16, {kHiddenSize, (2 * kDFlashInterSize) / tp});
+                dw.down_proj           = mt(dl.down_proj, NumericFormat::BF16, {kDFlashInterSize / tp, kHiddenSize});
+                dw.mlp_conv_base       = mt(dl.mlp_conv_base, NumericFormat::BF16, {kHiddenSize, kDFlashConvKernelSize, 2});
+                dw.mlp_conv_proj       = mt(dl.mlp_conv_proj, NumericFormat::BF16, {kHiddenSize, kDFlashConvProjRows});
+            }
+            rv.dflash.selector_hidden_proj   = mt(b.dflash.selector_hidden_proj, NumericFormat::BF16, {kHiddenSize, kDFlashSelectorRank});
+            rv.dflash.selector_pred_codebook = mt(b.dflash.selector_pred_codebook, NumericFormat::BF16, {kDFlashSelectorRank, kPaddedVocabSize});
+            rv.dflash.selector_succ_codebook = mt(b.dflash.selector_succ_codebook, NumericFormat::BF16, {kDFlashSelectorRank, kPaddedVocabSize});
+        }
+
+        // Opt-in per-row scaled INT8 / FP8 E4M3 LM Head quantization (0 extra resident VRAM).
+        // All other dense weights stay in native BF16 (measured faster on Volta SM70 than FP16).
+        if (output_head != OutputHeadStorage::Native) {
+            int prev_dev = 0;
+            CUDA_CHECK(cudaGetDevice(&prev_dev));
+            const int rank_dev = materialized.physical_device(rank);
+            if (prev_dev != rank_dev) { CUDA_CHECK(cudaSetDevice(rank_dev)); }
+            const DType q_dtype = (output_head == OutputHeadStorage::Fp8E4M3Rowwise)
+                                      ? DType::FP8_E4M3FN
+                                      : DType::I8;
+            ops::inkling2_quantize_rowwise_inplace(rv.output_head, rv.output_head_scales, q_dtype,
+                                                   nullptr);
+            if (prev_dev != rank_dev) { CUDA_CHECK(cudaSetDevice(prev_dev)); }
         }
     }
 

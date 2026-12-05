@@ -2701,4 +2701,11 @@ void inkling2_swap_pass_banks(const Tensor& src_bank0, const Tensor& prelude,
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace detail {
+void warmup_attn_res_module() {
+    cudaFuncAttributes attr{};
+    (void)cudaFuncGetAttributes(&attr, inkling2_rmsnorm_h2304_kernel);
+}
+} // namespace detail
+
 } // namespace ninfer::ops

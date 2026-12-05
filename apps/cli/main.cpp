@@ -265,6 +265,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
             }
             print_metric(backend + " accepted by pos", positions.str());
         }
+        if (speculative.ngram_rounds != 0) {
+            print_metric(backend + " ngram rounds", std::to_string(speculative.ngram_rounds));
+            print_metric(
+                backend + " ngram acceptance",
+                format_percent(speculative.ngram_accepted_tokens, speculative.ngram_drafted_tokens));
+        }
     }
 }
 
@@ -311,6 +317,7 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity    = cli.kv_capacity;
         engine_options.prefill_chunk  = cli.prefill_chunk;
         engine_options.kv_cache       = cli.kv_cache;
+        engine_options.output_head    = cli.output_head;
         engine_options.ram_kv         = cli.ram_kv;
         engine_options.prefix_cache_tokens = cli.prefix_cache_tokens;
         engine_options.volta_long_attention = cli.volta_long_attention;

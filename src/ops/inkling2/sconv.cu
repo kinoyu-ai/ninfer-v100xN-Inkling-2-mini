@@ -70,6 +70,54 @@ __global__ void sconv_static_prefill_kernel(const __nv_bfloat16* __restrict__ x,
     state[2 * channels + c] = s2;
 }
 
+// 2D-parallel out-of-place static FIR prefill (x != out, tokens >= 16 -> saturates all 80 SMs!)
+__global__ void sconv_static_prefill_2d_kernel(const __nv_bfloat16* __restrict__ x,
+                                               const __nv_bfloat16* __restrict__ weight,
+                                               float* __restrict__ state,
+                                               __nv_bfloat16* __restrict__ out,
+                                               const __nv_bfloat16* __restrict__ residual_add,
+                                               int channels, int tokens) {
+    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (c >= channels) { return; }
+
+    const int t_beg = static_cast<int>(blockIdx.y) * 32;
+    const int t_end = min(tokens, t_beg + 32);
+
+    const float w0 = __bfloat162float(__ldg(weight + c * 4 + 0));
+    const float w1 = __bfloat162float(__ldg(weight + c * 4 + 1));
+    const float w2 = __bfloat162float(__ldg(weight + c * 4 + 2));
+    const float w3 = __bfloat162float(__ldg(weight + c * 4 + 3));
+
+    float s0, s1, s2;
+    if (blockIdx.y == 0) {
+        s0 = state[0 * channels + c];
+        s1 = state[1 * channels + c];
+        s2 = state[2 * channels + c];
+    } else {
+        s0 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 3) * channels + c));
+        s1 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 2) * channels + c));
+        s2 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 1) * channels + c));
+    }
+
+    for (int t = t_beg; t < t_end; ++t) {
+        const std::int64_t off = static_cast<std::int64_t>(t) * channels + c;
+        const float xt         = __bfloat162float(__ldg(x + off));
+        float y                = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * kInvSqrt5;
+        if (residual_add != nullptr) { y += __bfloat162float(__ldg(residual_add + off)); }
+        out[off] = __float2bfloat16_rn(y);
+        s0       = s1;
+        s1       = s2;
+        s2       = xt;
+    }
+
+    // Only blockIdx.y == 0 touches state (read above, updated below from immutable x -> race-free!)
+    if (blockIdx.y == 0) {
+        state[0 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 3) * channels + c));
+        state[1 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 2) * channels + c));
+        state[2 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 1) * channels + c));
+    }
+}
+
 __global__ void sconv_static_decode_kernel(const __nv_bfloat16* __restrict__ x,
                                            const __nv_bfloat16* __restrict__ weight,
                                            float* __restrict__ state_pool,
@@ -272,6 +320,59 @@ __global__ void sconv_dynamic_prefill_kernel(const __nv_bfloat16* __restrict__ x
     state[0 * channels + c] = s0;
     state[1 * channels + c] = s1;
     state[2 * channels + c] = s2;
+}
+
+// 2D-parallel out-of-place dynamic FIR prefill (x != out, tokens >= 16 -> saturates all 80 SMs!)
+__global__ void sconv_dynamic_prefill_2d_kernel(const __nv_bfloat16* __restrict__ x,
+                                                const __nv_bfloat16* __restrict__ dyn_w,
+                                                const __nv_bfloat16* __restrict__ static_w,
+                                                float* __restrict__ state,
+                                                __nv_bfloat16* __restrict__ out,
+                                                int channels, int num_kv_heads, int tokens) {
+    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (c >= channels) { return; }
+
+    const int t_beg    = static_cast<int>(blockIdx.y) * 32;
+    const int t_end    = min(tokens, t_beg + 32);
+    const int head_dim = channels / num_kv_heads;
+    const int head     = c / head_dim;
+
+    const float sw0 = __bfloat162float(__ldg(static_w + c * 4 + 0));
+    const float sw1 = __bfloat162float(__ldg(static_w + c * 4 + 1));
+    const float sw2 = __bfloat162float(__ldg(static_w + c * 4 + 2));
+    const float sw3 = __bfloat162float(__ldg(static_w + c * 4 + 3));
+
+    float s0, s1, s2;
+    if (blockIdx.y == 0) {
+        s0 = state[0 * channels + c];
+        s1 = state[1 * channels + c];
+        s2 = state[2 * channels + c];
+    } else {
+        s0 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 3) * channels + c));
+        s1 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 2) * channels + c));
+        s2 = __bfloat162float(__ldg(x + static_cast<std::int64_t>(t_beg - 1) * channels + c));
+    }
+
+    for (int t = t_beg; t < t_end; ++t) {
+        const std::int64_t off  = static_cast<std::int64_t>(t) * channels + c;
+        const __nv_bfloat16* dw = dyn_w + (static_cast<std::int64_t>(t) * num_kv_heads + head) * 4;
+        const float w0          = sw0 + __bfloat162float(__ldg(dw + 0));
+        const float w1          = sw1 + __bfloat162float(__ldg(dw + 1));
+        const float w2          = sw2 + __bfloat162float(__ldg(dw + 2));
+        const float w3          = sw3 + __bfloat162float(__ldg(dw + 3));
+
+        const float xt = __bfloat162float(__ldg(x + off));
+        out[off]       = __float2bfloat16_rn((w0 * xt + w1 * s2 + w2 * s1 + w3 * s0 + xt) * kInvSqrt9);
+        s0             = s1;
+        s1             = s2;
+        s2             = xt;
+    }
+
+    if (blockIdx.y == 0) {
+        state[0 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 3) * channels + c));
+        state[1 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 2) * channels + c));
+        state[2 * channels + c] = __bfloat162float(__ldg(x + static_cast<std::int64_t>(tokens - 1) * channels + c));
+    }
 }
 
 __global__ void sconv_dynamic_decode_kernel(const __nv_bfloat16* __restrict__ x,
@@ -867,12 +968,22 @@ void inkling2_sconv_static_prefill(const Tensor& x, const Tensor& weight, float*
     const int channels = x.ne[0];
     const int tokens   = x.ne[1];
     const int blocks   = (channels + 255) / 256;
-    sconv_static_prefill_kernel<<<blocks, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data),
-        static_cast<const __nv_bfloat16*>(weight.data), state_lane,
-        static_cast<__nv_bfloat16*>(out.data),
-        residual_add ? static_cast<const __nv_bfloat16*>(residual_add->data) : nullptr,
-        channels, tokens);
+    if (x.data != out.data && tokens >= 16) {
+        const dim3 grid((channels + 127) / 128, (tokens + 31) / 32);
+        sconv_static_prefill_2d_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data), state_lane,
+            static_cast<__nv_bfloat16*>(out.data),
+            residual_add ? static_cast<const __nv_bfloat16*>(residual_add->data) : nullptr,
+            channels, tokens);
+    } else {
+        sconv_static_prefill_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data), state_lane,
+            static_cast<__nv_bfloat16*>(out.data),
+            residual_add ? static_cast<const __nv_bfloat16*>(residual_add->data) : nullptr,
+            channels, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -915,12 +1026,21 @@ void inkling2_sconv_dynamic_prefill(const Tensor& x, const Tensor& dyn_w, const 
                                     cudaStream_t stream) {
     const int channels = x.ne[0];
     const int tokens   = x.ne[1];
-    const int blocks   = (channels + 255) / 256;
-    sconv_dynamic_prefill_kernel<<<blocks, 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data),
-        static_cast<const __nv_bfloat16*>(dyn_w.data),
-        static_cast<const __nv_bfloat16*>(static_w.data), state_lane,
-        static_cast<__nv_bfloat16*>(out.data), channels, num_kv_heads, tokens);
+    if (x.data != out.data && tokens >= 16) {
+        const dim3 grid((channels + 127) / 128, (tokens + 31) / 32);
+        sconv_dynamic_prefill_2d_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(dyn_w.data),
+            static_cast<const __nv_bfloat16*>(static_w.data), state_lane,
+            static_cast<__nv_bfloat16*>(out.data), channels, num_kv_heads, tokens);
+    } else {
+        const int blocks = (channels + 255) / 256;
+        sconv_dynamic_prefill_kernel<<<blocks, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(dyn_w.data),
+            static_cast<const __nv_bfloat16*>(static_w.data), state_lane,
+            static_cast<__nv_bfloat16*>(out.data), channels, num_kv_heads, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1160,5 +1280,12 @@ void inkling2_tp2_packet_allreduce_argmax(const Tensor& local_vals, const Tensor
         rank, columns, shard_rows, static_cast<std::int32_t*>(output_ids.data));
     CUDA_CHECK(cudaGetLastError());
 }
+
+namespace detail {
+void warmup_sconv_module() {
+    cudaFuncAttributes attr{};
+    (void)cudaFuncGetAttributes(&attr, sconv_static_prefill_kernel);
+}
+} // namespace detail
 
 } // namespace ninfer::ops

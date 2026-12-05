@@ -117,6 +117,9 @@ void validate_draft_ids(const artifact::Binder& binder, artifact::ObjectHandle h
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, qwen3_6::StartupFeatures features,
                                bool expert_storage) {
+    if (features.output_head != OutputHeadStorage::Native) {
+        throw std::invalid_argument("--lm-head-dtype int8|fp8 is only supported for inkling2-mini");
+    }
     if (features.volta_fast_decode) {
         throw std::invalid_argument("volta_fast_decode requires QUASAR SM70 TP2 Text/None/MTP");
     }

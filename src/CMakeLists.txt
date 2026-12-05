@@ -318,13 +318,25 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
     ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_qpn_split.cu
     ops/launcher/gqa_attention_volta_flash.cu
     ops/launcher/gqa_attention_volta_splitd.cu
-    ops/launcher/vision_attention_volta_flash.cu
+    ops/launcher/vision_attention_volta_flash.cu)
+  # Self-contained Inkling-2-Mini Volta SM70 kernels: compile with RDC OFF so ptxas
+  # performs full whole-kernel inlining, eliminates ABI stub calls, and optimizes registers.
+  add_library(ninfer_inkling2_ops STATIC
     ops/inkling2/bf16_linear.cu
     ops/inkling2/attn_res_control.cu
     ops/inkling2/sconv.cu
     ops/inkling2/attention.cu
     ops/inkling2/sparse_moe.cu
-    ops/inkling2/dspark.cu)
+    ops/inkling2/dspark.cu
+    ops/inkling2/dflash2.cu)
+  ninfer_internal_includes(ninfer_inkling2_ops)
+  set_target_properties(ninfer_inkling2_ops PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+  target_compile_options(ninfer_inkling2_ops PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--expt-relaxed-constexpr>)
+  target_link_libraries(ninfer_inkling2_ops PRIVATE ninfer_core CUDA::cudart)
+  target_link_libraries(ninfer_ops PUBLIC ninfer_inkling2_ops)
   target_link_libraries(ninfer_ops PRIVATE nvidia::cutlass::cutlass)
   target_compile_options(ninfer_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   set_source_files_properties(

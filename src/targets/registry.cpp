@@ -148,7 +148,15 @@ ConstructedTarget construct_registered(const EngineOptions& options, ExecutionCo
     auto load_plan = Target::plan_load(binder, options, weights_profile);
     // The curve describes one device's geometry: TP splits heads, PP splits layers.
     // Resolve the symmetric runtime reservation against the smallest device budget.
-    auto sequence_planner = Target::make_sequence_planner(device, options, weights_profile);
+    auto sequence_planner = [&]() {
+        if constexpr (requires {
+                          Target::make_sequence_planner(device, options, weights_profile, load_plan);
+                      }) {
+            return Target::make_sequence_planner(device, options, weights_profile, load_plan);
+        } else {
+            return Target::make_sequence_planner(device, options, weights_profile);
+        }
+    }();
     const runtime::SequenceCapacityCurve curve = sequence_planner.capacity_curve();
     std::vector<std::size_t> preflight_runtime_bytes;
     preflight_runtime_bytes.reserve(static_cast<std::size_t>(tp));

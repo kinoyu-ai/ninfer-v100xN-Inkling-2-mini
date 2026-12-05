@@ -84,6 +84,34 @@ struct MtpHandles {
     artifact::ObjectHandle markov_hidden_out_bias;
 };
 
+struct DFlashHandles {
+    bool bound = false;
+    artifact::ObjectHandle fc;
+    artifact::ObjectHandle hidden_norm;
+    artifact::ObjectHandle final_norm;
+
+    struct Layer {
+        artifact::ObjectHandle input_norm;
+        artifact::ObjectHandle post_attention_norm;
+        artifact::ObjectHandle q_proj;
+        artifact::ObjectHandle kv_proj;
+        artifact::ObjectHandle q_norm;
+        artifact::ObjectHandle k_norm;
+        artifact::ObjectHandle o_proj;
+        artifact::ObjectHandle attn_conv_base;
+        artifact::ObjectHandle attn_conv_proj;
+        artifact::ObjectHandle gate_up;
+        artifact::ObjectHandle down_proj;
+        artifact::ObjectHandle mlp_conv_base;
+        artifact::ObjectHandle mlp_conv_proj;
+    };
+    std::array<Layer, kDFlashNumLayers> layers{};
+
+    artifact::ObjectHandle selector_hidden_proj;
+    artifact::ObjectHandle selector_pred_codebook;
+    artifact::ObjectHandle selector_succ_codebook;
+};
+
 struct ArtifactBindings {
     artifact::ObjectHandle res_tokenizer_json;
     artifact::ObjectHandle res_tokenizer_config_json;
@@ -100,21 +128,24 @@ struct ArtifactBindings {
 
     std::array<LayerHandles, kNumPhysLayers> layers{};
     MtpHandles mtp;
+    DFlashHandles dflash;
 };
 
 struct ArtifactLoadPlan {
     ArtifactBindings bindings;
     artifact::MaterializationPlan materialization;
-    int tp                  = 1;
-    bool mtp_enabled        = false;
-    std::uint32_t draft_tokens = 0;
+    int tp                        = 1;
+    SpecMode spec_mode            = SpecMode::None;
+    std::uint32_t draft_tokens    = 0;
+    OutputHeadStorage output_head = OutputHeadStorage::Native;
 };
 
 [[nodiscard]] ArtifactLoadPlan bind_artifact(artifact::Binder& binder, const EngineOptions& options);
 
 [[nodiscard]] LoadedModelData materialize_model(const ArtifactBindings& bindings,
                                                 artifact::MaterializedArtifact&& materialized,
-                                                int tp, bool mtp_enabled,
-                                                std::uint32_t draft_tokens);
+                                                int tp, SpecMode spec_mode,
+                                                std::uint32_t draft_tokens,
+                                                OutputHeadStorage output_head = OutputHeadStorage::Native);
 
 } // namespace ninfer::targets::inkling2_mini::detail

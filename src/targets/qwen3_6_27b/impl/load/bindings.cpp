@@ -957,6 +957,9 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     if (tp == 4 && features.vision) {
         throw std::invalid_argument("qwen3_6_27b: TP4 does not support Vision");
     }
+    if (features.output_head != OutputHeadStorage::Native) {
+        throw std::invalid_argument("--lm-head-dtype int8|fp8 is only supported for inkling2-mini");
+    }
     if (features.volta_fast_decode && (!quasar || (tp != 1 && tp != 2 && tp != 4) || pp != 1 ||
                                        features.vision || (features.dflash() && tp != 2))) {
         throw std::invalid_argument("volta_fast_decode requires QUASAR SM70 TP1/TP2/TP4 Text/None/MTP, or TP2 Text/DFlash");

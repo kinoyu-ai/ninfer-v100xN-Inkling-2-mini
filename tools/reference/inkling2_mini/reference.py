@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Independent PyTorch reference oracle for thinkingmachines/Inkling-2-Mini + DSpark MTP.
+"""Independent PyTorch reference oracle for thinkingmachines/Inkling-2-Mini + DSpark MTP
+and incoai/Inkling-2-Mini-DFlash2.
 
 Preserves exact checkpoint NVFP4 (layers 0..19) and MXFP8 (layers 20..23) codes/scales
 and executes the full 48-logical-layer looped architecture (prelude 0..5, 3 passes over 6..17,
-epilogue 18..23) plus optional DSpark MTP drafter (`mtp.safetensors`).
+epilogue 18..23) plus optional DSpark MTP (`mtp.safetensors`) and DFlash2 drafters.
 """
 
 from __future__ import annotations
@@ -125,8 +126,68 @@ class DynamicSConvState:
         return (out + xf) / math.sqrt(2 * self.k + 1)
 
 
+def dflash2_grouped_conv(
+    x: torch.Tensor,
+    dyn: torch.Tensor,
+    base_kernel: torch.Tensor,
+    side: int,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Exact 2-tap dynamic grouped convolution for DFlash2.
+
+    x: [T, H], dyn: [T, 2 * 2 * (H // group_size)], base_kernel: [2, 2, H], side in {0, 1}.
+    Within a block of length T, out[t, c] = coeff[t, 0, c] * x[t, c] + (t >= 1 ? coeff[t, 1, c] * x[t - 1, c] : 0).
+    """
+    T, H = x.shape
+    G = H // group_size
+    xf = x.float()
+    dyn_side = dyn.float().view(T, 2, 2, G)[:, side]  # [T, 2, G]
+    dyn_ch = dyn_side.repeat_interleave(group_size, dim=-1)  # [T, 2, H]
+    coeff = base_kernel.float()[side].unsqueeze(0) + dyn_ch  # [T, 2, H]
+    out = coeff[:, 0, :] * xf
+    if T > 1:
+        out[1:] = out[1:] + coeff[1:, 1, :] * xf[:-1]
+    return out
+
+
+def dflash2_selector_walk(
+    anchor_token: int,
+    unary_logits: torch.Tensor,  # [D, valid_vocab] raw (un-softcapped!)
+    gate: torch.Tensor,          # [D, rank]
+    pred_codebook: torch.Tensor, # [vocab, rank]
+    succ_codebook: torch.Tensor, # [vocab, rank]
+    top_k: int = 16,
+    softcap: float = 30.0,
+) -> list[int]:
+    """Exact DFlash2 candidate selector with selector_softcap_mode='after_correction'."""
+    D = unary_logits.shape[0]
+    top_vals, top_ids = torch.topk(unary_logits.float(), k=top_k, dim=-1, largest=True, sorted=True)
+    pred_f = pred_codebook.float()
+    succ_f = succ_codebook.float()
+    gate_f = gate.float()
+    selected = int(anchor_token)
+    drafted: list[int] = []
+    for step in range(D):
+        cands = top_ids[step]  # [top_k]
+        u_vals = top_vals[step]  # [top_k]
+        prev_vec = pred_f[selected] * gate_f[step]  # [rank]
+        corr = torch.matmul(succ_f[cands], prev_vec)  # [top_k]
+        raw = u_vals + corr
+        scores = softcap * torch.tanh(raw / softcap) if softcap > 0.0 else raw
+        best_idx = int(torch.argmax(scores).item())
+        selected = int(cands[best_idx].item())
+        drafted.append(selected)
+    return drafted
+
+
 class Inkling2MiniReference:
-    def __init__(self, model_dir: Path, device: torch.device, bf16_boundaries: bool = True):
+    def __init__(
+        self,
+        model_dir: Path,
+        device: torch.device,
+        bf16_boundaries: bool = True,
+        dflash2_dir: Path | None = None,
+    ):
         self.model_dir = model_dir
         self.device = device
         self.bf16_boundaries = bf16_boundaries
@@ -186,6 +247,16 @@ class Inkling2MiniReference:
                 for k in msf.keys():
                     self.mtp[k] = msf.get_tensor(k).to(device)
             print(f"Loaded MTP weights: {len(self.mtp)} tensors")
+
+        # Load DFlash2 weights if provided
+        self.dflash2: dict[str, torch.Tensor] = {}
+        self.dflash2_cfg: dict[str, Any] = {}
+        if dflash2_dir is not None:
+            self.dflash2_cfg = json.loads((dflash2_dir / "config.json").read_text(encoding="utf-8"))
+            with safe_open(str(dflash2_dir / "model.safetensors"), framework="pt", device="cpu") as dsf:
+                for k in dsf.keys():
+                    self.dflash2[k] = dsf.get_tensor(k).to(device)
+            print(f"Loaded DFlash2 weights: {len(self.dflash2)} tensors from {dflash2_dir}")
 
     def _bound(self, x: torch.Tensor) -> torch.Tensor:
         return x.to(torch.bfloat16).float() if self.bf16_boundaries else x.float()
@@ -593,13 +664,112 @@ class Inkling2MiniReference:
             prev = tok
         return drafted
 
+    # ---- Inkling-2-Mini-DFlash2 Reference ----
+    @torch.no_grad()
+    def dflash2_draft_block(
+        self,
+        anchor_token: int,
+        ctx_captures: torch.Tensor,  # [ctx_len, 4, H]
+        block_size: int = 8,
+    ) -> list[int]:
+        if not self.dflash2:
+            raise RuntimeError("DFlash2 weights not loaded; pass --dflash2-dir")
+        ctx_len = ctx_captures.shape[0]
+        ctx_pos = torch.arange(ctx_len, device=self.device)
+        blk_pos = torch.arange(ctx_len, ctx_len + block_size, device=self.device)
+
+        dc = self.dflash2_cfg.get("dflash_config", {})
+        mask_token_id = int(dc.get("mask_token_id", 200056))
+        swa_window = int(self.dflash2_cfg.get("sliding_window", 2048))
+        rope_theta_raw = self.dflash2_cfg.get("rope_theta")
+        if rope_theta_raw is None and isinstance(self.dflash2_cfg.get("rope_parameters"), dict):
+            rope_theta_raw = self.dflash2_cfg["rope_parameters"].get("rope_theta")
+        rope_theta = float(rope_theta_raw if rope_theta_raw is not None else 10000.0)
+        num_layers = int(self.dflash2_cfg.get("num_hidden_layers", 5))
+        df_heads = int(self.dflash2_cfg.get("num_attention_heads", 32))
+        df_kv_heads = int(self.dflash2_cfg.get("num_key_value_heads", 8))
+        df_head_dim = int(self.dflash2_cfg.get("head_dim", 128))
+        conv_group = int(dc.get("conv_group_size", 16))
+        top_k = int(dc.get("selector_top_k", 16))
+        softcap = float(dc.get("final_logit_softcapping", 30.0))
+        rep = df_heads // df_kv_heads
+
+        # Target embeddings: embed_norm(embed_tokens([anchor, mask_token_id, ...]))
+        blk_ids = torch.tensor([anchor_token] + [mask_token_id] * (block_size - 1), dtype=torch.long, device=self.device)
+        h = F.embedding(blk_ids, self.weights["embed.weight"].float())
+        h = self._bound(rms_norm(h, self.weights["embed_norm.weight"], self.eps))  # [block_size, H]
+
+        # Context feature fusion: concat [ctx_len, 4*H] -> fc -> hidden_norm
+        ctx_flat = ctx_captures.reshape(ctx_len, 4 * self.hidden)
+        ctx_h = self._bound(rms_norm(self._lin(ctx_flat, self.dflash2["fc.weight"]), self.dflash2["hidden_norm.weight"], self.eps))
+
+        for li in range(num_layers):
+            lp = f"layers.{li}."
+            # Shared K/V projections for context KV
+            k_ctx = self._lin(ctx_h, self.dflash2[lp + "self_attn.k_proj.weight"]).view(ctx_len, df_kv_heads, df_head_dim)
+            v_ctx = self._bound(self._lin(ctx_h, self.dflash2[lp + "self_attn.v_proj.weight"])).view(ctx_len, df_kv_heads, df_head_dim)
+            k_ctx = self._bound(self._apply_rope_neox(self._bound(rms_norm(k_ctx, self.dflash2[lp + "self_attn.k_norm.weight"], self.eps)), ctx_pos, theta=rope_theta))
+
+            # Pre-attention norm + 2-tap dynamic conv (side 0)
+            h_ln = self._bound(rms_norm(h, self.dflash2[lp + "input_layernorm.weight"], self.eps))
+            a_dyn = self._bound(self._lin(h_ln, self.dflash2[lp + "attention_conv.kernel_projection.weight"]))
+            a_base = self.dflash2[lp + "attention_conv.base_kernel"]
+            a_in = self._bound(dflash2_grouped_conv(h_ln, a_dyn, a_base, side=0, group_size=conv_group))
+
+            q = self._lin(a_in, self.dflash2[lp + "self_attn.q_proj.weight"]).view(block_size, df_heads, df_head_dim)
+            k_b = self._lin(a_in, self.dflash2[lp + "self_attn.k_proj.weight"]).view(block_size, df_kv_heads, df_head_dim)
+            v_b = self._bound(self._lin(a_in, self.dflash2[lp + "self_attn.v_proj.weight"])).view(block_size, df_kv_heads, df_head_dim)
+            q = self._bound(self._apply_rope_neox(self._bound(rms_norm(q, self.dflash2[lp + "self_attn.q_norm.weight"], self.eps)), blk_pos, theta=rope_theta))
+            k_b = self._bound(self._apply_rope_neox(self._bound(rms_norm(k_b, self.dflash2[lp + "self_attn.k_norm.weight"], self.eps)), blk_pos, theta=rope_theta))
+
+            # Non-causal across block with exact per-query SWA-2048 window over context
+            k_all = torch.cat([k_ctx, k_b], dim=0).repeat_interleave(rep, dim=1)  # [ctx_len + block_size, Hq, D]
+            v_all = torch.cat([v_ctx, v_b], dim=0).repeat_interleave(rep, dim=1)
+            scores = torch.einsum("thd,shd->ths", q, k_all) * (df_head_dim**-0.5)
+            # Context positions 0..ctx_len-1 are visible to query bi iff k_pos >= (ctx_len + bi) - (swa_window - 1)
+            if ctx_len > 0:
+                min_k = (blk_pos - (swa_window - 1)).clamp(min=0)  # [block_size]
+                ctx_mask = ctx_pos[None, :] < min_k[:, None]  # [block_size, ctx_len]
+                scores[:, :, :ctx_len] = scores[:, :, :ctx_len].masked_fill(ctx_mask[:, None, :], float("-inf"))
+            probs = F.softmax(scores, dim=-1)
+            attn_val = self._bound(torch.einsum("ths,shd->thd", probs, v_all).reshape(block_size, df_heads * df_head_dim))
+            attn_out = self._bound(self._lin(attn_val, self.dflash2[lp + "self_attn.o_proj.weight"]))
+            attn_out = self._bound(dflash2_grouped_conv(attn_out, a_dyn, a_base, side=1, group_size=conv_group))
+            h = self._bound(h.float() + attn_out.float())
+
+            # Post-attention norm + 2-tap dynamic conv (side 0) + SwiGLU MLP + conv (side 1)
+            h_mln = self._bound(rms_norm(h, self.dflash2[lp + "post_attention_layernorm.weight"], self.eps))
+            m_dyn = self._bound(self._lin(h_mln, self.dflash2[lp + "mlp_conv.kernel_projection.weight"]))
+            m_base = self.dflash2[lp + "mlp_conv.base_kernel"]
+            m_in = self._bound(dflash2_grouped_conv(h_mln, m_dyn, m_base, side=0, group_size=conv_group))
+            g = self._lin(m_in, self.dflash2[lp + "mlp.gate_proj.weight"])
+            u = self._lin(m_in, self.dflash2[lp + "mlp.up_proj.weight"])
+            m_out = self._bound(self._lin(self._bound(F.silu(g) * u), self.dflash2[lp + "mlp.down_proj.weight"]))
+            m_out = self._bound(dflash2_grouped_conv(m_out, m_dyn, m_base, side=1, group_size=conv_group))
+            h = self._bound(h.float() + m_out.float())
+
+        h_draft = self._bound(rms_norm(h[1:], self.dflash2["norm.weight"], self.eps))  # [block_size - 1, H]
+        gate = self._bound(self._lin(h_draft, self.dflash2["candidate_selector.hidden_projection.weight"]))  # [D, 256]
+        unary = self._bound(self._lin(h_draft, self.weights["unembed.weight"]))[:, : self.unpadded_vocab]
+        return dflash2_selector_walk(
+            anchor_token=anchor_token,
+            unary_logits=unary,
+            gate=gate,
+            pred_codebook=self.dflash2["candidate_selector.predecessor_codebook"],
+            succ_codebook=self.dflash2["candidate_selector.successor_codebook"],
+            top_k=top_k,
+            softcap=softcap,
+        )
+
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, required=True)
+    ap.add_argument("--dflash2-dir", type=Path, default=None)
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--save", type=Path, default=None)
     ap.add_argument("--test-mtp", action="store_true")
+    ap.add_argument("--test-dflash2", action="store_true")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(str(args.model_dir))
@@ -610,9 +780,10 @@ def main() -> None:
     print(f"Prompt IDs: {prompt_ids}")
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    model = Inkling2MiniReference(args.model_dir, device=device, bf16_boundaries=True)
+    model = Inkling2MiniReference(args.model_dir, device=device, bf16_boundaries=True, dflash2_dir=args.dflash2_dir)
     cache = model.init_cache()
-    capture_set = {5, 23, 41, 48} if args.test_mtp else None
+    need_caps = args.test_mtp or args.test_dflash2
+    capture_set = {5, 23, 41, 48} if need_caps else None
 
     t0 = time.time()
     logits, caps, trace = model.forward(prompt_ids, cache, capture_layers=capture_set, record_trace=True)
@@ -621,13 +792,13 @@ def main() -> None:
     for v, i in zip(topv.tolist(), topi.tolist()):
         print(f"  id={i:6d} logit={v:8.4f} text={tok.decode([i])!r}")
 
-    all_caps = [torch.stack([caps[l] for l in (5, 23, 41, 48)], dim=1)] if args.test_mtp else []
+    all_caps = [torch.stack([caps[l] for l in (5, 23, 41, 48)], dim=1)] if need_caps else []
     generated = [int(topi[0].item())]
     first_logits = logits.cpu().clone()
 
     for step in range(1, args.max_tokens):
         nxt_logits, step_caps, _ = model.forward([generated[-1]], cache, capture_layers=capture_set, record_trace=False)
-        if args.test_mtp:
+        if need_caps:
             all_caps.append(torch.stack([step_caps[l] for l in (5, 23, 41, 48)], dim=1))
         nxt = int(torch.argmax(nxt_logits).item())
         generated.append(nxt)
@@ -657,6 +828,26 @@ def main() -> None:
             total_accepted += acc
             print(f"DSpark @step {pos_idx} (anchor={anchor}): acc={acc}/7  draft={drafted}  truth={truth}")
         print(f"DSpark mean accepted: {total_accepted / max(1, (total_drafted // 7)):.2f} / 7")
+
+    if args.test_dflash2 and len(generated) >= 10:
+        ctx_caps_full = torch.cat(all_caps, dim=0)
+        total_drafted = 0
+        total_accepted = 0
+        for pos_idx in range(0, min(len(generated) - 8, 16), 4):
+            ctx_len = len(prompt_ids) + pos_idx
+            anchor = generated[pos_idx]
+            drafted = model.dflash2_draft_block(anchor, ctx_caps_full[:ctx_len], block_size=8)
+            truth = generated[pos_idx + 1 : pos_idx + 8]
+            acc = 0
+            for d, g in zip(drafted, truth):
+                if d == g:
+                    acc += 1
+                else:
+                    break
+            total_drafted += len(drafted)
+            total_accepted += acc
+            print(f"DFlash2 @step {pos_idx} (anchor={anchor}): acc={acc}/7  draft={drafted}  truth={truth}")
+        print(f"DFlash2 mean accepted: {total_accepted / max(1, (total_drafted // 7)):.2f} / 7")
 
     if args.save is not None:
         torch.save(

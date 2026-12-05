@@ -30,6 +30,12 @@ enum class KvCacheStorage : std::uint8_t {
     Int8Group64,
 };
 
+enum class OutputHeadStorage : std::uint8_t {
+    Native,
+    Int8Rowwise,
+    Fp8E4M3Rowwise,
+};
+
 enum class KvCapacityMode : std::uint8_t {
     Explicit,
     Automatic,
@@ -139,6 +145,8 @@ struct EngineOptions {
     // More rounds favor active streams at the cost of the prefilling request's TTFT.
     std::uint32_t prefill_decode_rounds = 1;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // Opt-in per-row scaled INT8 / FP8 E4M3 quantization of the LM head (inkling2-mini only).
+    OutputHeadStorage output_head      = OutputHeadStorage::Native;
     // Complete-history SM70 TP2/TP4 long attention with coarser KV partitions and FP32 PV.
     // Numerically qualified, not output-bit-equivalent to the default profile.
     bool volta_long_attention          = false;
@@ -444,13 +452,16 @@ struct GenerationTimings {
 };
 
 struct SpeculativeStats {
-    SpeculativeBackend backend    = SpeculativeBackend::None;
-    bool enabled                  = false;
-    std::uint32_t draft_window    = 0;
-    std::uint64_t rounds          = 0;
-    std::uint64_t drafted_tokens  = 0;
-    std::uint64_t accepted_tokens = 0;
-    std::uint64_t fallback_steps  = 0;
+    SpeculativeBackend backend          = SpeculativeBackend::None;
+    bool enabled                        = false;
+    std::uint32_t draft_window          = 0;
+    std::uint64_t rounds                = 0;
+    std::uint64_t drafted_tokens        = 0;
+    std::uint64_t accepted_tokens       = 0;
+    std::uint64_t fallback_steps        = 0;
+    std::uint64_t ngram_rounds          = 0;
+    std::uint64_t ngram_drafted_tokens  = 0;
+    std::uint64_t ngram_accepted_tokens = 0;
     std::vector<std::uint64_t> accepted_per_position;
 };
 

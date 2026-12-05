@@ -54,6 +54,7 @@ struct ServeOptions {
     // --devices, or synthesized as {device} when --devices is omitted).
     std::vector<int> devices;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    OutputHeadStorage output_head          = OutputHeadStorage::Native;
     RamKvOptions ram_kv;
     std::uint32_t prefix_cache_tokens = 384000;
     bool volta_long_attention = false;

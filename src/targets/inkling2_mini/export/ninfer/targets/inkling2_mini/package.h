@@ -97,6 +97,10 @@ struct Package {
     [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
                                                                const EngineOptions& options,
                                                                WeightsProfile weights_profile);
+    [[nodiscard]] static SequencePlanner make_sequence_planner(DeviceContext& device,
+                                                               const EngineOptions& options,
+                                                               WeightsProfile weights_profile,
+                                                               const LoadPlan& load_plan);
     [[nodiscard]] static std::unique_ptr<Program>
     create_program(const LoadedModel& model, SequencePlan&& plan, ExecutionContext& execution);
 };

@@ -13,6 +13,7 @@
 #include "ninfer/ops/sampling.h"
 #include "targets/inkling2_mini/impl/artifact/model_view.h"
 #include "targets/inkling2_mini/impl/config.h"
+#include "targets/inkling2_mini/impl/runtime/spec_controller.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -55,15 +56,20 @@ std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
 }
 
 struct SequenceLayoutSpec {
-    int tp                         = 1;
-    std::uint32_t max_context      = 2048;
-    std::uint32_t max_concurrency  = 1;
-    std::uint32_t prefill_chunk    = 1024;
-    std::uint32_t main_page_groups = 32;
-    bool mtp_enabled               = false;
-    std::uint32_t draft_tokens     = 0;
-    bool use_cuda_graph            = true;
+    int tp                          = 1;
+    std::uint32_t max_context       = 2048;
+    std::uint32_t max_concurrency   = 1;
+    std::uint32_t prefill_chunk     = 1024;
+    std::uint32_t main_page_groups  = 32;
+    KvCacheStorage kv_cache         = KvCacheStorage::BFloat16;
+    SpecMode spec_mode              = SpecMode::None;
+    bool mtp_enabled                = false;
+    std::uint32_t draft_tokens      = 0;
+    bool use_cuda_graph             = true;
     SpeculativeBackend spec_backend = SpeculativeBackend::None;
+
+    [[nodiscard]] bool is_dspark() const noexcept { return spec_mode == SpecMode::DSpark; }
+    [[nodiscard]] bool is_dflash2() const noexcept { return spec_mode == SpecMode::DFlash2; }
 };
 
 struct SequenceRegions {
@@ -82,6 +88,12 @@ struct SequenceRegions {
     TensorRegion mtp_fold_w;
     TensorRegion mtp_fold_b;
     TensorRegion mtp_f_rnn;
+
+    // Optional Inkling-2-Mini-DFlash2 persistent regions (zero global KV!)
+    std::array<TensorRegion, kDFlashNumLayers> dflash_swa_k{};
+    std::array<TensorRegion, kDFlashNumLayers> dflash_swa_v{};
+    TensorRegion dflash_mask_embed;
+    std::int32_t dflash_swa_ring_cap = kDFlashSwaRingCap;
 
     // Fixed-address round metadata buffers (CUDA Graph capturable)
     TensorRegion round_token_ids;
@@ -106,6 +118,7 @@ struct SequenceRegions {
     TensorRegion round_dec_meta;       // coalesced single-H2D packet for Decode/Verify
     TensorRegion round_res_draft_meta; // coalesced single-H2D packet for B=1 fused resolve+draft
 
+    std::int32_t swa_ring_cap     = kSwaRingCap;
     std::size_t lane_sconv_floats = 0;
     std::size_t total_bytes       = 0;
 };
@@ -210,6 +223,25 @@ struct WorkspaceRegions {
     TensorRegion mtp_rnn_latent;  // BF16 [256, max_B]
     TensorRegion mtp_anchor_emb;  // BF16 [H, max_B]
 
+    // Inkling-2-Mini-DFlash2 scratch
+    TensorRegion dflash_flat_caps;    // BF16 [4*H, max_dec_T]
+    TensorRegion dflash_ctx_h;        // BF16 [H, max_T]
+    TensorRegion dflash_kv_ctx;       // BF16 [2*kv_dim, 5*max_T]
+    TensorRegion dflash_conv_dyn;     // BF16 [576, max_B * 8]
+    TensorRegion dflash_conv_in;      // BF16 [H, max_B * 8]
+    TensorRegion dflash_q_raw;        // BF16 [4096/tp, max_B * 8]
+    TensorRegion dflash_kv_raw;       // BF16 [2*kv_dim, max_B * 8]
+    TensorRegion dflash_q;            // BF16 [128, 32/tp, max_B * 8]
+    TensorRegion dflash_attn_val;     // BF16 [4096/tp, max_B * 8]
+    TensorRegion dflash_gate_up;      // BF16 [13824/tp, max_B * 8]
+    TensorRegion dflash_mlp_act;      // BF16 [6912/tp, max_B * 8]
+    TensorRegion dflash_sel_gate;     // BF16 [256, max_B * 7]
+    TensorRegion dflash_topk_partial; // I64  [16, topk_parts, max_B * 7]
+    TensorRegion dflash_topk_local;   // I64  [16, max_B * 7]
+    TensorRegion dflash_topk_global;  // I64  [16, max_B * 7]
+    TensorRegion dflash_topk_gather;  // I64  [32, max_B * 7] (non-P2P TP2 fallback)
+    TensorRegion dflash_topk_pkt;     // U8   [kInkling2DFlashTopkPktTotalBytes] (TP2 P2P)
+
     std::size_t total_bytes = 0;
 };
 
@@ -230,22 +262,56 @@ SequenceRegions build_sequence_regions(const SequenceLayoutSpec& spec) {
     main_spec.logical_page_capacity = logical_pages;
     main_spec.table_rows            = B;
     main_spec.plane_order           = PagedKVPlaneOrder::PageMajor;
-    main_spec.planes.reserve(kNumGlobalLogicalLayers * 2);
-    for (int i = 0; i < kNumGlobalLogicalLayers * 2; ++i) {
-        main_spec.planes.push_back(PagedKVPlaneSpec{
-            .dtype          = DType::BF16,
-            .leading_extent = kHeadDim,
-            .head_extent    = num_kv,
-            .alignment      = 256,
-        });
+    if (spec.kv_cache == KvCacheStorage::Int8Group64) {
+        main_spec.planes.reserve(kNumGlobalLogicalLayers * 4);
+        for (int i = 0; i < kNumGlobalLogicalLayers; ++i) {
+            main_spec.planes.push_back(PagedKVPlaneSpec{
+                .dtype          = DType::I8,
+                .leading_extent = kHeadDim,
+                .head_extent    = num_kv,
+                .alignment      = 256,
+            });
+            main_spec.planes.push_back(PagedKVPlaneSpec{
+                .dtype          = DType::FP16,
+                .leading_extent = kHeadDim / 64,
+                .head_extent    = num_kv,
+                .alignment      = 256,
+            });
+            main_spec.planes.push_back(PagedKVPlaneSpec{
+                .dtype          = DType::I8,
+                .leading_extent = kHeadDim,
+                .head_extent    = num_kv,
+                .alignment      = 256,
+            });
+            main_spec.planes.push_back(PagedKVPlaneSpec{
+                .dtype          = DType::FP16,
+                .leading_extent = kHeadDim / 64,
+                .head_extent    = num_kv,
+                .alignment      = 256,
+            });
+        }
+    } else {
+        main_spec.planes.reserve(kNumGlobalLogicalLayers * 2);
+        for (int i = 0; i < kNumGlobalLogicalLayers * 2; ++i) {
+            main_spec.planes.push_back(PagedKVPlaneSpec{
+                .dtype          = DType::BF16,
+                .leading_extent = kHeadDim,
+                .head_extent    = num_kv,
+                .alignment      = 256,
+            });
+        }
     }
     r.main_kv = plan_paged_kv_pool(b, main_spec);
 
+    // Must hold kSwaWindow + prefill_chunk so chunked prefill attn_prologue never overwrites
+    // ring slots still inside the first token's SWA window [start_pos - kSwaWindow + 1, start_pos]!
+    r.swa_ring_cap = std::max<std::int32_t>(
+        kSwaRingCap, kSwaWindow + static_cast<std::int32_t>(spec.prefill_chunk));
     for (int i = 0; i < kNumLocalLogicalLayers; ++i) {
         r.swa_k[static_cast<std::size_t>(i)] =
-            b.add_tensor(DType::BF16, {kHeadDim, num_kv, kSwaRingCap, B}, 256, "swa_k");
+            b.add_tensor(DType::BF16, {kHeadDim, num_kv, r.swa_ring_cap, B}, 256, "swa_k");
         r.swa_v[static_cast<std::size_t>(i)] =
-            b.add_tensor(DType::BF16, {kHeadDim, num_kv, kSwaRingCap, B}, 256, "swa_v");
+            b.add_tensor(DType::BF16, {kHeadDim, num_kv, r.swa_ring_cap, B}, 256, "swa_v");
     }
 
     r.lane_sconv_floats = static_cast<std::size_t>(kNumLogicalLayers) * 3ULL *
@@ -261,30 +327,46 @@ SequenceRegions build_sequence_regions(const SequenceLayoutSpec& spec) {
             {static_cast<std::int32_t>(r.lane_sconv_floats), kMtpMaxBlockSize, B}, 256,
             "sconv_verify");
 
-        PagedKVPoolSpec mtp_spec;
-        mtp_spec.page_group_count      = spec.main_page_groups;
-        mtp_spec.logical_page_capacity = logical_pages;
-        mtp_spec.table_rows            = B;
-        mtp_spec.plane_order           = PagedKVPlaneOrder::PageMajor;
-        for (int i = 0; i < 2; ++i) {
-            mtp_spec.planes.push_back(PagedKVPlaneSpec{
-                .dtype          = DType::BF16,
-                .leading_extent = kHeadDim,
-                .head_extent    = num_kv,
-                .alignment      = 256,
-            });
+        if (spec.is_dspark()) {
+            PagedKVPoolSpec mtp_spec;
+            mtp_spec.page_group_count      = spec.main_page_groups;
+            mtp_spec.logical_page_capacity = logical_pages;
+            mtp_spec.table_rows            = B;
+            mtp_spec.plane_order           = PagedKVPlaneOrder::PageMajor;
+            for (int i = 0; i < 2; ++i) {
+                mtp_spec.planes.push_back(PagedKVPlaneSpec{
+                    .dtype          = DType::BF16,
+                    .leading_extent = kHeadDim,
+                    .head_extent    = num_kv,
+                    .alignment      = 256,
+                });
+            }
+            r.mtp_global_kv = plan_paged_kv_pool(b, mtp_spec);
+            for (int i = 0; i < 2; ++i) {
+                r.mtp_swa_k[static_cast<std::size_t>(i)] =
+                    b.add_tensor(DType::BF16, {kHeadDim, num_kv, r.swa_ring_cap, B}, 256,
+                                 "mtp_swa_k");
+                r.mtp_swa_v[static_cast<std::size_t>(i)] =
+                    b.add_tensor(DType::BF16, {kHeadDim, num_kv, r.swa_ring_cap, B}, 256,
+                                 "mtp_swa_v");
+            }
+            const std::int32_t vrows = kPaddedVocabSize / spec.tp;
+            r.mtp_fold_w = b.add_tensor(DType::BF16, {kMtpMarkovRank, vrows}, 256, "mtp_fold_w");
+            r.mtp_fold_b = b.add_tensor(DType::FP32, {vrows}, 256, "mtp_fold_b");
+            r.mtp_f_rnn  = b.add_tensor(DType::BF16, {kHiddenSize, B}, 256, "mtp_f_rnn");
+        } else if (spec.is_dflash2()) {
+            r.dflash_swa_ring_cap = kDFlashSwaRingCap;
+            for (int i = 0; i < kDFlashNumLayers; ++i) {
+                r.dflash_swa_k[static_cast<std::size_t>(i)] = b.add_tensor(
+                    DType::BF16, {kDFlashHeadDim, num_kv, r.dflash_swa_ring_cap, B}, 256,
+                    "dflash_swa_k");
+                r.dflash_swa_v[static_cast<std::size_t>(i)] = b.add_tensor(
+                    DType::BF16, {kDFlashHeadDim, num_kv, r.dflash_swa_ring_cap, B}, 256,
+                    "dflash_swa_v");
+            }
+            r.dflash_mask_embed =
+                b.add_tensor(DType::BF16, {kHiddenSize}, 256, "dflash_mask_embed");
         }
-        r.mtp_global_kv = plan_paged_kv_pool(b, mtp_spec);
-        for (int i = 0; i < 2; ++i) {
-            r.mtp_swa_k[static_cast<std::size_t>(i)] =
-                b.add_tensor(DType::BF16, {kHeadDim, num_kv, kSwaRingCap, B}, 256, "mtp_swa_k");
-            r.mtp_swa_v[static_cast<std::size_t>(i)] =
-                b.add_tensor(DType::BF16, {kHeadDim, num_kv, kSwaRingCap, B}, 256, "mtp_swa_v");
-        }
-        const std::int32_t vrows = kPaddedVocabSize / spec.tp;
-        r.mtp_fold_w = b.add_tensor(DType::BF16, {kMtpMarkovRank, vrows}, 256, "mtp_fold_w");
-        r.mtp_fold_b = b.add_tensor(DType::FP32, {vrows}, 256, "mtp_fold_b");
-        r.mtp_f_rnn  = b.add_tensor(DType::BF16, {kHiddenSize, B}, 256, "mtp_f_rnn");
     }
 
     r.round_token_ids    = b.add_tensor(DType::I32, {max_T}, 256, "round_token_ids");
@@ -365,9 +447,13 @@ WorkspaceRegions build_workspace_regions(const SequenceLayoutSpec& spec) {
     w.q_clip        = b.add_tensor(DType::BF16, {kHeadDim, num_q, max_T}, 256, "q_clip");
     w.rel_bias_f32  = b.add_tensor(DType::FP32, {kRelExtent, num_q, max_T}, 256, "rel_bias");
     w.attn_val      = b.add_tensor(DType::BF16, {q_dim, max_T}, 256, "attn_val");
+    const std::int32_t max_attn_q =
+        spec.is_dflash2() ? std::max(num_q, kDFlashNumQHeads / spec.tp) : num_q;
+    const std::int32_t split_slots =
+        std::max<std::int32_t>(32 * std::min<std::int32_t>(max_dec_T, 8), 16 * max_dec_T);
     w.split_scratch =
-        b.add_tensor(DType::FP32, {kHeadDim + 4, 16, num_q, max_dec_T}, 256, "split_scratch");
-    w.attn_split_done = b.add_tensor(DType::I32, {num_q * max_dec_T}, 256, "attn_split_done");
+        b.add_tensor(DType::FP32, {kHeadDim + 4, max_attn_q, split_slots}, 256, "split_scratch");
+    w.attn_split_done = b.add_tensor(DType::I32, {max_attn_q * max_dec_T}, 256, "attn_split_done");
     w.kv_done         = b.add_tensor(DType::I32, {num_kv}, 256, "kv_done");
 
     w.ctrl_z    = b.add_tensor(DType::BF16, {2 * kHiddenSize, 3 * max_T}, 256, "ctrl_z");
@@ -404,29 +490,71 @@ WorkspaceRegions build_workspace_regions(const SequenceLayoutSpec& spec) {
         const std::int32_t blk_T = B * kMtpMaxBlockSize;
         const std::int32_t drf_T = B * (kMtpMaxBlockSize - 1);
         w.mtp_target_caps = b.add_tensor(DType::BF16, {kHiddenSize, 4, max_T}, 256, "mtp_caps");
-        w.mtp_ctx_h       = b.add_tensor(DType::BF16, {kHiddenSize, 3 * max_T}, 256, "mtp_ctx_h");
-        w.mtp_kv_ctx      = b.add_tensor(DType::BF16, {2 * kv_dim, 3 * max_T}, 256, "mtp_kv_ctx");
         w.mtp_h           = b.add_tensor(DType::BF16, {kHiddenSize, blk_T}, 256, "mtp_h");
         w.mtp_norm        = b.add_tensor(DType::BF16, {kHiddenSize, blk_T}, 256, "mtp_norm");
-        w.mtp_qkv         = b.add_tensor(DType::BF16, {5120 / spec.tp, blk_T}, 256, "mtp_qkv");
-        w.mtp_q           = b.add_tensor(DType::BF16, {kHeadDim, num_q, blk_T}, 256, "mtp_q");
         w.mtp_kb          = b.add_tensor(DType::BF16, {kHeadDim, num_kv, blk_T}, 256, "mtp_kb");
         w.mtp_vb          = b.add_tensor(DType::BF16, {kHeadDim, num_kv, blk_T}, 256, "mtp_vb");
-        w.mtp_attn_val    = b.add_tensor(DType::BF16, {q_dim, blk_T}, 256, "mtp_attn_val");
         w.mtp_attn_out    = b.add_tensor(DType::BF16, {kHiddenSize, blk_T}, 256, "mtp_attn_out");
-        w.mtp_gate_up =
-            b.add_tensor(DType::BF16, {(2 * kMtpInterSize) / spec.tp, blk_T}, 256, "mtp_gu");
-        w.mtp_mlp_act =
-            b.add_tensor(DType::BF16, {kMtpInterSize / spec.tp, blk_T}, 256, "mtp_act");
         w.mtp_mlp_out     = b.add_tensor(DType::BF16, {kHiddenSize, blk_T}, 256, "mtp_mlp_out");
         w.mtp_draft_h     = b.add_tensor(DType::BF16, {kHiddenSize, drf_T}, 256, "mtp_draft_h");
         w.mtp_base_logits = b.add_tensor(DType::BF16, {vrows, drf_T}, 256, "mtp_base_logits");
-        w.mtp_rnn_state   = b.add_tensor(DType::BF16, {kMtpMarkovRank, B, 2}, 256, "mtp_rnn_state");
-        w.mtp_rnn_z       = b.add_tensor(DType::BF16, {2 * kMtpMarkovRank + 2 * kHiddenSize, B},
-                                         256, "mtp_rnn_z");
-        w.mtp_rnn_proj    = b.add_tensor(DType::BF16, {3 * kMtpMarkovRank, B}, 256, "mtp_rnn_proj");
-        w.mtp_rnn_latent  = b.add_tensor(DType::BF16, {kMtpMarkovRank, B}, 256, "mtp_rnn_lat");
         w.mtp_anchor_emb  = b.add_tensor(DType::BF16, {kHiddenSize, B}, 256, "mtp_anchor_emb");
+
+        if (spec.is_dspark()) {
+            w.mtp_ctx_h    = b.add_tensor(DType::BF16, {kHiddenSize, 3 * max_T}, 256, "mtp_ctx_h");
+            w.mtp_kv_ctx   = b.add_tensor(DType::BF16, {2 * kv_dim, 3 * max_T}, 256, "mtp_kv_ctx");
+            w.mtp_qkv      = b.add_tensor(DType::BF16, {5120 / spec.tp, blk_T}, 256, "mtp_qkv");
+            w.mtp_q        = b.add_tensor(DType::BF16, {kHeadDim, num_q, blk_T}, 256, "mtp_q");
+            w.mtp_attn_val = b.add_tensor(DType::BF16, {q_dim, blk_T}, 256, "mtp_attn_val");
+            w.mtp_gate_up =
+                b.add_tensor(DType::BF16, {(2 * kMtpInterSize) / spec.tp, blk_T}, 256, "mtp_gu");
+            w.mtp_mlp_act =
+                b.add_tensor(DType::BF16, {kMtpInterSize / spec.tp, blk_T}, 256, "mtp_act");
+            w.mtp_rnn_state =
+                b.add_tensor(DType::BF16, {kMtpMarkovRank, B, 2}, 256, "mtp_rnn_state");
+            w.mtp_rnn_z = b.add_tensor(
+                DType::BF16, {2 * kMtpMarkovRank + 2 * kHiddenSize, B}, 256, "mtp_rnn_z");
+            w.mtp_rnn_proj =
+                b.add_tensor(DType::BF16, {3 * kMtpMarkovRank, B}, 256, "mtp_rnn_proj");
+            w.mtp_rnn_latent =
+                b.add_tensor(DType::BF16, {kMtpMarkovRank, B}, 256, "mtp_rnn_lat");
+        } else if (spec.is_dflash2()) {
+            const std::int32_t df_num_q   = kDFlashNumQHeads / spec.tp;
+            const std::int32_t df_q_dim   = df_num_q * kDFlashHeadDim;
+            const std::int32_t topk_parts = (vrows + 2047) / 2048;
+            w.dflash_flat_caps =
+                b.add_tensor(DType::BF16, {4 * kHiddenSize, max_dec_T}, 256, "df_fcaps");
+            w.dflash_ctx_h = b.add_tensor(DType::BF16, {kHiddenSize, max_T}, 256, "df_ctx_h");
+            w.dflash_kv_ctx =
+                b.add_tensor(DType::BF16, {2 * kv_dim, kDFlashNumLayers * max_T}, 256, "df_kv_ctx");
+            w.dflash_conv_dyn =
+                b.add_tensor(DType::BF16, {kDFlashConvProjRows, blk_T}, 256, "df_cdyn");
+            w.dflash_conv_in = b.add_tensor(DType::BF16, {kHiddenSize, blk_T}, 256, "df_cin");
+            w.dflash_q_raw   = b.add_tensor(DType::BF16, {df_q_dim, blk_T}, 256, "df_q_raw");
+            w.dflash_kv_raw  = b.add_tensor(DType::BF16, {2 * kv_dim, blk_T}, 256, "df_kv_raw");
+            w.dflash_q =
+                b.add_tensor(DType::BF16, {kDFlashHeadDim, df_num_q, blk_T}, 256, "df_q");
+            w.dflash_attn_val = b.add_tensor(DType::BF16, {df_q_dim, blk_T}, 256, "df_aval");
+            w.dflash_gate_up =
+                b.add_tensor(DType::BF16, {(2 * kDFlashInterSize) / spec.tp, blk_T}, 256, "df_gu");
+            w.dflash_mlp_act =
+                b.add_tensor(DType::BF16, {kDFlashInterSize / spec.tp, blk_T}, 256, "df_act");
+            w.dflash_sel_gate =
+                b.add_tensor(DType::BF16, {kDFlashSelectorRank, drf_T}, 256, "df_sgate");
+            w.dflash_topk_partial = b.add_tensor(
+                DType::I64, {kDFlashSelectorTopK, topk_parts, drf_T}, 256, "df_tkp");
+            w.dflash_topk_local =
+                b.add_tensor(DType::I64, {kDFlashSelectorTopK, drf_T}, 256, "df_tkl");
+            w.dflash_topk_global =
+                b.add_tensor(DType::I64, {kDFlashSelectorTopK, drf_T}, 256, "df_tkg");
+            if (spec.tp == 2) {
+                w.dflash_topk_gather =
+                    b.add_tensor(DType::I64, {2 * kDFlashSelectorTopK, drf_T}, 256, "df_tkga");
+                w.dflash_topk_pkt = b.add_tensor(
+                    DType::U8, {static_cast<std::int32_t>(ops::kInkling2DFlashTopkPktTotalBytes)},
+                    256, "df_tkpkt");
+            }
+        }
     }
 
     w.total_bytes = b.finish(256, "inkling2_ws");
@@ -494,6 +622,10 @@ struct RankState {
     Tensor mtp_fold_b;
     Tensor mtp_f_rnn;
 
+    std::array<Tensor, kDFlashNumLayers> dflash_swa_k{};
+    std::array<Tensor, kDFlashNumLayers> dflash_swa_v{};
+    Tensor dflash_mask_embed;
+
     Tensor round_token_ids;
     Tensor round_positions;
     Tensor round_tok_lanes;
@@ -532,10 +664,14 @@ struct RankState {
     Tensor fused_tp2_pkt;
     Tensor argmax_tp2_pkt;
 
-    // MTP workspace
+    // MTP / DFlash2 workspace
     Tensor mtp_target_caps, mtp_ctx_h, mtp_kv_ctx, mtp_h, mtp_norm, mtp_qkv, mtp_q, mtp_kb, mtp_vb,
         mtp_attn_val, mtp_attn_out, mtp_gate_up, mtp_mlp_act, mtp_mlp_out, mtp_draft_h,
         mtp_base_logits, mtp_rnn_state, mtp_rnn_z, mtp_rnn_proj, mtp_rnn_latent, mtp_anchor_emb;
+    Tensor dflash_flat_caps, dflash_ctx_h, dflash_kv_ctx, dflash_conv_dyn, dflash_conv_in,
+        dflash_q_raw, dflash_kv_raw, dflash_q, dflash_attn_val, dflash_gate_up, dflash_mlp_act,
+        dflash_sel_gate, dflash_topk_partial, dflash_topk_local, dflash_topk_global,
+        dflash_topk_gather, dflash_topk_pkt;
 };
 
 struct SingleDeviceGraph {
@@ -594,10 +730,17 @@ public:
     ProgramImpl(const LoadedModelData& model, SequencePlanImpl plan, ExecutionContext& execution)
         : model_(model), plan_(std::move(plan)), ec_(execution), tp_(plan_.spec.tp),
           max_concurrency_(plan_.spec.max_concurrency), max_context_(plan_.spec.max_context),
-          prefill_chunk_(plan_.spec.prefill_chunk), mtp_enabled_(plan_.spec.mtp_enabled),
+          prefill_chunk_(plan_.spec.prefill_chunk), spec_mode_(plan_.spec.spec_mode),
+          mtp_enabled_(plan_.spec.mtp_enabled),
+          dspark_enabled_(plan_.spec.spec_mode == SpecMode::DSpark),
+          dflash_enabled_(plan_.spec.spec_mode == SpecMode::DFlash2),
           draft_tokens_(plan_.spec.draft_tokens), use_cuda_graph_(plan_.spec.use_cuda_graph) {
         if (ec_.device_count != tp_) {
             throw std::invalid_argument("inkling2 ProgramImpl: ExecutionContext width != tp");
+        }
+        if (model_.spec_mode != plan_.spec.spec_mode) {
+            throw std::logic_error(
+                "inkling2 ProgramImpl: SequencePlan spec_mode does not match LoadedModelData");
         }
         if (tp_ == 2) {
             const bool p2p = ops::enable_peer_access(ec_);
@@ -611,6 +754,7 @@ public:
             rs.dev   = &(*ec_.dev[static_cast<std::size_t>(r)]);
             rs.model = &model_.view(r);
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            ops::inkling2_warmup_modules(rs.dev->device);
             ops::inkling2_ensure_argmax_scratch(rs.dev->device, 32768);
             ops::inkling2_ensure_moe_scratch(rs.dev->device,
                                              std::max<std::size_t>(prefill_chunk_, 256));
@@ -750,54 +894,144 @@ public:
             }
 
             if (mtp_enabled_) {
-                rs.sconv_verify  = sr.sconv_verify.bind(s_span);
-                rs.mtp_global_kv = std::make_unique<PagedKVPool>(s_span, sr.mtp_global_kv);
-                for (int i = 0; i < 2; ++i) {
-                    rs.mtp_swa_k[static_cast<std::size_t>(i)] =
-                        sr.mtp_swa_k[static_cast<std::size_t>(i)].bind(s_span);
-                    rs.mtp_swa_v[static_cast<std::size_t>(i)] =
-                        sr.mtp_swa_v[static_cast<std::size_t>(i)].bind(s_span);
-                }
-                rs.mtp_fold_w = sr.mtp_fold_w.bind(s_span);
-                rs.mtp_fold_b = sr.mtp_fold_b.bind(s_span);
-                rs.mtp_f_rnn  = sr.mtp_f_rnn.bind(s_span);
-
+                rs.sconv_verify    = sr.sconv_verify.bind(s_span);
                 rs.mtp_target_caps = wr.mtp_target_caps.bind(w_span);
-                rs.mtp_ctx_h       = wr.mtp_ctx_h.bind(w_span);
-                rs.mtp_kv_ctx      = wr.mtp_kv_ctx.bind(w_span);
                 rs.mtp_h           = wr.mtp_h.bind(w_span);
                 rs.mtp_norm        = wr.mtp_norm.bind(w_span);
-                rs.mtp_qkv         = wr.mtp_qkv.bind(w_span);
-                rs.mtp_q           = wr.mtp_q.bind(w_span);
                 rs.mtp_kb          = wr.mtp_kb.bind(w_span);
                 rs.mtp_vb          = wr.mtp_vb.bind(w_span);
-                rs.mtp_attn_val    = wr.mtp_attn_val.bind(w_span);
                 rs.mtp_attn_out    = wr.mtp_attn_out.bind(w_span);
-                rs.mtp_gate_up     = wr.mtp_gate_up.bind(w_span);
-                rs.mtp_mlp_act     = wr.mtp_mlp_act.bind(w_span);
                 rs.mtp_mlp_out     = wr.mtp_mlp_out.bind(w_span);
                 rs.mtp_draft_h     = wr.mtp_draft_h.bind(w_span);
                 rs.mtp_base_logits = wr.mtp_base_logits.bind(w_span);
-                rs.mtp_rnn_state   = wr.mtp_rnn_state.bind(w_span);
-                rs.mtp_rnn_z       = wr.mtp_rnn_z.bind(w_span);
-                rs.mtp_rnn_proj    = wr.mtp_rnn_proj.bind(w_span);
-                rs.mtp_rnn_latent  = wr.mtp_rnn_latent.bind(w_span);
                 rs.mtp_anchor_emb  = wr.mtp_anchor_emb.bind(w_span);
 
-                // Precompute folded Markov head on GPU once:
-                // fold_w [256, vocab_rows] = output_head [2304, vocab_rows] @ hidden_out_weight^T
-                // fold_b [vocab_rows]      = output_head [2304, vocab_rows] @ hidden_out_bias
-                Tensor wt_tmp(rs.ar_staging.data, DType::BF16, {kHiddenSize, kMtpMarkovRank});
-                ops::inkling2_bf16_transpose_2d(rs.model->mtp.markov_hidden_out_weight, wt_tmp,
-                                                rs.dev->stream);
-                ops::inkling2_bf16_linear(rs.model->output_head, wt_tmp, rs.mtp_fold_w,
-                                          rs.dev->stream);
-                Tensor b_in(rs.model->mtp.markov_hidden_out_bias.data, DType::BF16,
-                            {kHiddenSize, 1});
-                Tensor b_out(rs.mtp_fold_b.data, DType::FP32, {rs.model->vocab_rows, 1});
-                ops::inkling2_bf16_linear(b_in, rs.model->output_head, b_out, rs.dev->stream);
+                if (dspark_enabled_) {
+                    rs.mtp_global_kv = std::make_unique<PagedKVPool>(s_span, sr.mtp_global_kv);
+                    for (int i = 0; i < 2; ++i) {
+                        rs.mtp_swa_k[static_cast<std::size_t>(i)] =
+                            sr.mtp_swa_k[static_cast<std::size_t>(i)].bind(s_span);
+                        rs.mtp_swa_v[static_cast<std::size_t>(i)] =
+                            sr.mtp_swa_v[static_cast<std::size_t>(i)].bind(s_span);
+                    }
+                    rs.mtp_fold_w = sr.mtp_fold_w.bind(s_span);
+                    rs.mtp_fold_b = sr.mtp_fold_b.bind(s_span);
+                    rs.mtp_f_rnn  = sr.mtp_f_rnn.bind(s_span);
+
+                    rs.mtp_ctx_h      = wr.mtp_ctx_h.bind(w_span);
+                    rs.mtp_kv_ctx     = wr.mtp_kv_ctx.bind(w_span);
+                    rs.mtp_qkv        = wr.mtp_qkv.bind(w_span);
+                    rs.mtp_q          = wr.mtp_q.bind(w_span);
+                    rs.mtp_attn_val   = wr.mtp_attn_val.bind(w_span);
+                    rs.mtp_gate_up    = wr.mtp_gate_up.bind(w_span);
+                    rs.mtp_mlp_act    = wr.mtp_mlp_act.bind(w_span);
+                    rs.mtp_rnn_state  = wr.mtp_rnn_state.bind(w_span);
+                    rs.mtp_rnn_z      = wr.mtp_rnn_z.bind(w_span);
+                    rs.mtp_rnn_proj   = wr.mtp_rnn_proj.bind(w_span);
+                    rs.mtp_rnn_latent = wr.mtp_rnn_latent.bind(w_span);
+
+                    // Precompute folded Markov head on GPU once:
+                    // fold_w [256, vocab_rows] = output_head [2304, vocab_rows] @ hidden_out_weight^T
+                    // fold_b [vocab_rows]      = output_head [2304, vocab_rows] @ hidden_out_bias
+                    Tensor wt_tmp(rs.ar_staging.data, DType::BF16, {kHiddenSize, kMtpMarkovRank});
+                    ops::inkling2_bf16_transpose_2d(rs.model->mtp.markov_hidden_out_weight, wt_tmp,
+                                                    rs.dev->stream);
+                    const Tensor* oh_scales =
+                        (rs.model->output_head_scales.data != nullptr) ? &rs.model->output_head_scales
+                                                                       : nullptr;
+                    if (oh_scales != nullptr) {
+                        ops::inkling2_quant8_dequant_matmul_bf16(
+                            rs.model->output_head, *oh_scales, wt_tmp, rs.mtp_fold_w, rs.dev->stream);
+                    } else {
+                        ops::inkling2_bf16_linear(rs.model->output_head, wt_tmp, rs.mtp_fold_w,
+                                                  rs.dev->stream);
+                    }
+                    Tensor b_in(rs.model->mtp.markov_hidden_out_bias.data, DType::BF16,
+                                {kHiddenSize, 1});
+                    Tensor b_out(rs.mtp_fold_b.data, DType::FP32, {rs.model->vocab_rows, 1});
+                    ops::inkling2_bf16_linear(b_in, rs.model->output_head, b_out, rs.dev->stream,
+                                              nullptr, nullptr, oh_scales);
+                } else if (dflash_enabled_) {
+                    for (int i = 0; i < kDFlashNumLayers; ++i) {
+                        rs.dflash_swa_k[static_cast<std::size_t>(i)] =
+                            sr.dflash_swa_k[static_cast<std::size_t>(i)].bind(s_span);
+                        rs.dflash_swa_v[static_cast<std::size_t>(i)] =
+                            sr.dflash_swa_v[static_cast<std::size_t>(i)].bind(s_span);
+                    }
+                    rs.dflash_mask_embed = sr.dflash_mask_embed.bind(s_span);
+
+                    rs.dflash_flat_caps    = wr.dflash_flat_caps.bind(w_span);
+                    rs.dflash_ctx_h        = wr.dflash_ctx_h.bind(w_span);
+                    rs.dflash_kv_ctx       = wr.dflash_kv_ctx.bind(w_span);
+                    rs.dflash_conv_dyn     = wr.dflash_conv_dyn.bind(w_span);
+                    rs.dflash_conv_in      = wr.dflash_conv_in.bind(w_span);
+                    rs.dflash_q_raw        = wr.dflash_q_raw.bind(w_span);
+                    rs.dflash_kv_raw       = wr.dflash_kv_raw.bind(w_span);
+                    rs.dflash_q            = wr.dflash_q.bind(w_span);
+                    rs.dflash_attn_val     = wr.dflash_attn_val.bind(w_span);
+                    rs.dflash_gate_up      = wr.dflash_gate_up.bind(w_span);
+                    rs.dflash_mlp_act      = wr.dflash_mlp_act.bind(w_span);
+                    rs.dflash_sel_gate     = wr.dflash_sel_gate.bind(w_span);
+                    rs.dflash_topk_partial = wr.dflash_topk_partial.bind(w_span);
+                    rs.dflash_topk_local   = wr.dflash_topk_local.bind(w_span);
+                    rs.dflash_topk_global  = wr.dflash_topk_global.bind(w_span);
+                    if (tp_ == 2) {
+                        rs.dflash_topk_gather = wr.dflash_topk_gather.bind(w_span);
+                        rs.dflash_topk_pkt    = wr.dflash_topk_pkt.bind(w_span);
+                        CUDA_CHECK(cudaMemsetAsync(rs.dflash_topk_pkt.data, 0xff,
+                                                   ops::kInkling2DFlashTopkPktPayloadBytes,
+                                                   rs.dev->stream));
+                        CUDA_CHECK(cudaMemsetAsync(
+                            static_cast<std::uint8_t*>(rs.dflash_topk_pkt.data) +
+                                ops::kInkling2DFlashTopkPktPayloadBytes,
+                            0, ops::kInkling2DFlashTopkPktEpochBytes, rs.dev->stream));
+                    }
+                }
             }
             rs.dev->synchronize();
+        }
+        if (dflash_enabled_) {
+            // Precompute exact target mask token embedding once on all ranks:
+            // dflash_mask_embed = embed_norm(embed_tokens(kDFlashMaskTokenId=200056)).
+            const std::int32_t h_mask_id = kDFlashMaskTokenId;
+            std::array<Tensor, 2> mask_pair{}, ar_1_pair{};
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs = ranks_[static_cast<std::size_t>(r)];
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                CUDA_CHECK(cudaMemcpyAsync(rs.round_anchor_ids.data, &h_mask_id,
+                                           sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                           rs.dev->stream));
+                Tensor mid(rs.round_anchor_ids.data, DType::I32, {1});
+                mask_pair[r] = Tensor(rs.dflash_mask_embed.data, DType::BF16, {kHiddenSize, 1});
+                ar_1_pair[r] = Tensor(rs.ar_staging.data, DType::BF16, {kHiddenSize, 1});
+                ops::inkling2_embed_gather_shard(mid, rs.model->embed, rs.model->vocab_off,
+                                                 rs.model->vocab_rows, mask_pair[r], rs.dev->stream);
+            }
+            allreduce_bf16(mask_pair, ar_1_pair);
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs = ranks_[static_cast<std::size_t>(r)];
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                ops::inkling2_rmsnorm(mask_pair[r], &rs.model->embed_norm, mask_pair[r],
+                                      kRmsNormEps, rs.dev->stream);
+                rs.dev->synchronize();
+            }
+        } else if (tp_ == 2) {
+            // Eagerly warm up the ninfer_ops collective module on both ranks during Program init
+            // so the first prefill chunk pays zero CUDA 12 lazy module loading latency.
+            std::array<Tensor, 2> cur_1_pair{}, ar_1_pair{};
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs = ranks_[static_cast<std::size_t>(r)];
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                cur_1_pair[r] = Tensor(rs.cur.data, DType::BF16, {kHiddenSize, 1});
+                ar_1_pair[r]  = Tensor(rs.ar_staging.data, DType::BF16, {kHiddenSize, 1});
+                CUDA_CHECK(cudaMemsetAsync(cur_1_pair[r].data, 0, cur_1_pair[r].bytes(),
+                                           rs.dev->stream));
+            }
+            allreduce_bf16(cur_1_pair, ar_1_pair);
+            for (int r = 0; r < tp_; ++r) {
+                CUDA_CHECK(cudaSetDevice(ranks_[static_cast<std::size_t>(r)].dev->device));
+                ranks_[static_cast<std::size_t>(r)].dev->synchronize();
+            }
         }
         if (tp_ == 2 && peer_events_.has_value() && peer_events_->packet_storage(0) != nullptr) {
             can_fuse_t1_oproj_ar_sconv_ =
@@ -901,7 +1135,7 @@ public:
         const std::uint32_t pages = plan.impl_->summary.admission.main_kv_pages;
         for (int r = 0; r < tp_; ++r) {
             if (!ranks_[static_cast<std::size_t>(r)].main_kv->can_reserve(pages)) { return false; }
-            if (mtp_enabled_ &&
+            if (dspark_enabled_ &&
                 !ranks_[static_cast<std::size_t>(r)].mtp_global_kv->can_reserve(pages)) {
                 return false;
             }
@@ -933,7 +1167,17 @@ public:
         st.spec_stats.backend      = mtp_enabled_ ? plan_.spec.spec_backend : SpeculativeBackend::None;
         st.spec_stats.enabled      = mtp_enabled_;
         st.spec_stats.draft_window = mtp_enabled_ ? draft_tokens_ : 0;
-        if (mtp_enabled_) { st.spec_stats.accepted_per_position.assign(draft_tokens_, 0); }
+        if (mtp_enabled_) {
+            st.spec_stats.accepted_per_position.assign(draft_tokens_, 0);
+            st.ngram.reset();
+            st.ngram.push_tokens(st.prompt_tokens);
+            st.adaptive.reset(static_cast<int>(draft_tokens_), dflash_enabled_);
+            st.active_draft_len     = 0;
+            st.draft_from_ngram     = false;
+            st.last_ngram_match_len = 0;
+            st.prev_resolve_ms      = 0.0f;
+            st.prev_resolve_cold    = false;
+        }
 
         // Reserve & bind Paged KV allocations on every rank, zero sconv states & token counts
         for (int r = 0; r < tp_; ++r) {
@@ -942,7 +1186,7 @@ public:
             st.kv_alloc[static_cast<std::size_t>(r)] = rs.main_kv->reserve(st.reserved_pages);
             st.kv_alloc[static_cast<std::size_t>(r)].bind_row(static_cast<std::int32_t>(lane),
                                                               rs.dev->stream);
-            if (mtp_enabled_) {
+            if (dspark_enabled_) {
                 st.mtp_kv_alloc[static_cast<std::size_t>(r)] =
                     rs.mtp_global_kv->reserve(st.reserved_pages);
                 st.mtp_kv_alloc[static_cast<std::size_t>(r)].bind_row(
@@ -976,10 +1220,38 @@ public:
             return;
         }
         // If DSpark is enabled and request is greedy, draft the initial block anchored at first_token
+        // (preferring an exact n-gram match from the prompt when profitable to skip the drafter).
         if (mtp_enabled_ && st.options.sampling.temperature <= 0.0f) {
-            const std::uint32_t single_lane = lane;
-            run_dspark_draft_batch(std::span<const std::uint32_t>(&single_lane, 1));
-            st.has_draft = true;
+            const int max_allowed =
+                (max_context_ > st.seq_len + 1)
+                    ? std::min<int>(static_cast<int>(draft_tokens_),
+                                    static_cast<int>(max_context_ - st.seq_len - 1))
+                    : 0;
+            if (max_allowed >= 1) {
+                std::array<TokenId, 7> tmp_drafts{};
+                const auto ng =
+                    st.ngram.lookup(max_allowed, st.adaptive.min_ngram_len(), tmp_drafts.data());
+                const auto dec = st.adaptive.decide_next(ng, max_allowed,
+                                                         /*allow_fallback_to_normal=*/false);
+                if (dec.use_ngram && dec.draft_len >= 1) {
+                    for (int k = 0; k < dec.draft_len; ++k) {
+                        st.draft_tokens[static_cast<std::size_t>(k)] =
+                            tmp_drafts[static_cast<std::size_t>(k)];
+                    }
+                    st.active_draft_len     = dec.draft_len;
+                    st.draft_from_ngram     = true;
+                    st.last_ngram_match_len = ng.match_len;
+                    st.has_draft            = true;
+                } else if (dec.draft_len >= 1) {
+                    const std::uint32_t single_lane = lane;
+                    run_dspark_draft_batch(std::span<const std::uint32_t>(&single_lane, 1),
+                                           dec.draft_len);
+                    st.active_draft_len     = dec.draft_len;
+                    st.draft_from_ngram     = false;
+                    st.last_ngram_match_len = 0;
+                    st.has_draft            = true;
+                }
+            }
         }
     }
 
@@ -992,39 +1264,66 @@ public:
             throw std::invalid_argument("inkling2 decode_batch: invalid batch size");
         }
 
-        // Determine if entire batch qualifies for DSpark speculative verification
-        bool all_greedy = true;
-        bool can_spec   = mtp_enabled_;
+        // Determine if entire batch qualifies for speculative verification (DSpark or n-gram)
+        bool all_greedy            = true;
+        bool can_spec              = mtp_enabled_;
+        int batch_d                = static_cast<int>(draft_tokens_);
+        std::uint32_t max_seq_len  = 0;
         for (int b = 0; b < B; ++b) {
             const auto& st = lanes_[lanes[static_cast<std::size_t>(b)]];
             if (!st.active || st.prefilling) {
                 throw std::logic_error("inkling2 decode_batch: lane not decode-ready");
             }
+            max_seq_len = std::max(max_seq_len, st.seq_len);
             if (st.options.sampling.temperature > 0.0f) {
                 all_greedy = false;
                 can_spec   = false;
             }
-            if (!st.has_draft || budgets[static_cast<std::size_t>(b)].generated_tokens_remaining < 2 ||
-                st.seq_len + draft_tokens_ + 1 > max_context_) {
+            const int avail_ctx = (max_context_ > st.seq_len + 1)
+                                      ? static_cast<int>(max_context_ - st.seq_len - 1)
+                                      : 0;
+            if (!st.has_draft || st.active_draft_len < 1 ||
+                budgets[static_cast<std::size_t>(b)].generated_tokens_remaining < 2 ||
+                avail_ctx < 1) {
                 can_spec = false;
+            } else {
+                batch_d = std::min(batch_d, std::min(st.active_draft_len, avail_ctx));
             }
         }
+        if (batch_d < 1) { can_spec = false; }
+        const int ctx_bucket = (max_seq_len >= kLongAttnCtxThreshold) ? 1 : 0;
 
         pending_lanes_.assign(lanes.begin(), lanes.end());
         pending_was_spec_ = can_spec;
+        pending_spec_d_   = can_spec ? batch_d : 0;
         pending_emitted_counts_.assign(static_cast<std::size_t>(B), 1);
+        pending_acc_drafts_.assign(static_cast<std::size_t>(B), 0);
 
         if (can_spec) {
-            const int V = static_cast<int>(draft_tokens_) + 1; // verify_len (e.g. 8)
+            const int D_cur = batch_d;
+            const int V     = D_cur + 1; // verify_len in [2..8]
             pending_tokens_.assign(static_cast<std::size_t>(B * V), 0);
 
-            // Fast zero-sync pipelined path for B == 1, lane 0: resolve_draft_graphs_[acc-1]
-            // already wrote token_ids[1..D] into rs.dec_meta->token_ids[1..D] on BOTH ranks
-            // and queued async D2H into pinned_io_->draft_out! Copy only the prefix up through
-            // token_ids[0] so verify_graphs_[0] launches back-to-back with zero host sync!
+            auto& vslot = verify_graphs_[static_cast<std::size_t>(ctx_bucket)]
+                                        [static_cast<std::size_t>(B - 1)]
+                                        [static_cast<std::size_t>(D_cur - 1)];
+            const bool cold_verify = use_cuda_graph_ && !vslot.captured;
+
+            // Fast zero-sync pipelined path for B == 1, lane 0:
+            //   - If draft_in_flight: resolve_draft_graphs_[D_cur-1][acc-1] already wrote
+            //     token_ids[1..D_cur] into rs.dec_meta->token_ids[1..D_cur] on BOTH ranks.
+            //   - If resolve_in_flight (n-gram hit): resolve_only_graphs_[acc-1] is running
+            //     asynchronously on the same streams; enqueue full dec_meta H2D + verify behind it!
             const bool pipelined_b1 =
-                (B == 1 && lanes[0] == 0 && lanes_[0].draft_in_flight && verify_graphs_[0].captured);
-            if (!pipelined_b1) { flush_in_flight_draft(lanes_[0]); }
+                (B == 1 && lanes[0] == 0 && lanes_[0].draft_in_flight && vslot.captured);
+            const bool pipelined_resolve_only =
+                (!pipelined_b1 && B == 1 && lanes[0] == 0 && lanes_[0].resolve_in_flight &&
+                 !lanes_[0].draft_in_flight && vslot.captured);
+            if (pipelined_resolve_only) {
+                lanes_[0].resolve_in_flight = false;
+            } else if (!pipelined_b1) {
+                flush_in_flight_draft(lanes_[0]);
+            }
 
             // Ensure KV pages materialized for [seq_len .. seq_len + V) on every rank
             auto& dm            = pinned_io_->dec_meta;
@@ -1039,7 +1338,7 @@ public:
                 h_batch_lanes[b]      = static_cast<std::int32_t>(l);
                 h_ids[b * V + 0]      = st.last_token;
                 if (!pipelined_b1) {
-                    for (int d = 0; d < static_cast<int>(draft_tokens_); ++d) {
+                    for (int d = 0; d < D_cur; ++d) {
                         h_ids[b * V + 1 + d] = st.draft_tokens[static_cast<std::size_t>(d)];
                     }
                 }
@@ -1067,8 +1366,8 @@ public:
             }
             CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
-            // Run target verify forward (captured CUDA Graph per batch size B!)
-            run_verify_step_maybe_graph(B, V);
+            // Run target verify forward (captured CUDA Graph per (ctx_bucket, B, D_cur)!)
+            run_verify_step_maybe_graph(B, D_cur, ctx_bucket);
 
             // Download B * V predicted target tokens from rank 0 into pinned buffer
             auto* target_preds = pinned_io_->dec_out;
@@ -1080,7 +1379,7 @@ public:
             if (pipelined_b1) {
                 auto& st             = lanes_[0];
                 const auto* h_drafts = pinned_io_->draft_out;
-                for (int d = 0; d < static_cast<int>(draft_tokens_); ++d) {
+                for (int d = 0; d < D_cur; ++d) {
                     st.draft_tokens[static_cast<std::size_t>(d)] = h_drafts[d];
                 }
                 st.draft_in_flight = false;
@@ -1094,7 +1393,7 @@ public:
                     std::min<int>(V, static_cast<int>(budgets[static_cast<std::size_t>(b)]
                                                           .generated_tokens_remaining));
                 int acc = 0;
-                for (int d = 0; d < static_cast<int>(draft_tokens_) && (acc + 1) < max_emit; ++d) {
+                for (int d = 0; d < D_cur && (acc + 1) < max_emit; ++d) {
                     const TokenId pred = target_preds[b * V + d];
                     if (pred == st.draft_tokens[static_cast<std::size_t>(d)]) {
                         pending_tokens_[static_cast<std::size_t>(b * V + acc)] = pred;
@@ -1108,12 +1407,20 @@ public:
                 pending_tokens_[static_cast<std::size_t>(b * V + acc)] = target_preds[b * V + acc];
                 const int emitted = acc + 1;
                 pending_emitted_counts_[static_cast<std::size_t>(b)] = emitted;
+                pending_acc_drafts_[static_cast<std::size_t>(b)]     = acc;
                 ++st.spec_stats.rounds;
-                st.spec_stats.drafted_tokens += draft_tokens_;
+                st.spec_stats.drafted_tokens += static_cast<std::uint64_t>(D_cur);
                 st.spec_stats.accepted_tokens += static_cast<std::uint64_t>(acc);
+                if (st.draft_from_ngram) {
+                    ++st.spec_stats.ngram_rounds;
+                    st.spec_stats.ngram_drafted_tokens += static_cast<std::uint64_t>(D_cur);
+                    st.spec_stats.ngram_accepted_tokens += static_cast<std::uint64_t>(acc);
+                }
             }
 
-            const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+            const double dt       = std::chrono::duration<double>(Clock::now() - t0).count();
+            pending_decode_ms_    = static_cast<float>(dt * 1000.0);
+            pending_decode_cold_  = cold_verify;
             for (const std::uint32_t l : lanes) { lanes_[l].timings.decode_seconds += dt; }
 
             return runtime::BatchedGeneratedRound{
@@ -1125,7 +1432,18 @@ public:
         }
 
         // ---- Ordinary 1-token batched decode ----
-        flush_in_flight_draft(lanes_[0]);
+        const bool can_pipeline_normal_b1 =
+            (B == 1 && lanes[0] == 0 && lanes_[0].resolve_in_flight &&
+             !lanes_[0].draft_in_flight && all_greedy && !logits_capture_enabled_ &&
+             decode_graphs_[static_cast<std::size_t>(ctx_bucket)][0].captured);
+        if (can_pipeline_normal_b1) {
+            lanes_[0].resolve_in_flight = false;
+        } else {
+            flush_in_flight_draft(lanes_[0]);
+        }
+        const bool cold_decode =
+            use_cuda_graph_ && all_greedy && !logits_capture_enabled_ &&
+            !decode_graphs_[static_cast<std::size_t>(ctx_bucket)][static_cast<std::size_t>(B - 1)].captured;
         pending_tokens_.assign(static_cast<std::size_t>(B), 0);
         auto& dm            = pinned_io_->dec_meta;
         auto* h_ids         = dm.token_ids;
@@ -1159,7 +1477,7 @@ public:
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
         if (all_greedy && !logits_capture_enabled_) {
-            run_decode_greedy_maybe_graph(B);
+            run_decode_greedy_maybe_graph(B, ctx_bucket);
             CUDA_CHECK(cudaMemcpyAsync(pinned_io_->dec_out, ranks_[0].round_winner_ids.data, b_bytes,
                                        cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
             ranks_[0].dev->synchronize();
@@ -1169,12 +1487,14 @@ public:
             }
         } else {
             // Graph-captured forward + direct BF16 unembed + gather, then rank-0 stochastic sample!
-            run_decode_logits_maybe_graph(B);
+            run_decode_logits_maybe_graph(B, ctx_bucket);
             sample_from_gathered_logits(lanes, ops::kSamplePurposeDecode, pending_tokens_);
             if (!use_cuda_graph_ && tp_ == 2) { ranks_[1].dev->synchronize(); }
         }
 
-        const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+        const double dt      = std::chrono::duration<double>(Clock::now() - t0).count();
+        pending_decode_ms_   = static_cast<float>(dt * 1000.0);
+        pending_decode_cold_ = cold_decode;
         for (const std::uint32_t l : lanes) { lanes_[l].timings.decode_seconds += dt; }
 
         return runtime::BatchedGeneratedRound{
@@ -1190,12 +1510,14 @@ public:
                                std::span<const std::uint8_t> cancelled) {
         const auto t0 = Clock::now();
         const int B   = static_cast<int>(lanes.size());
-        const int V   = pending_was_spec_ ? (static_cast<int>(draft_tokens_) + 1) : 1;
+        const int V   = pending_was_spec_ ? (pending_spec_d_ + 1) : 1;
 
         if (pending_was_spec_) {
-            // Fast path for B == 1 continuing on lane 0 with CUDA Graphs: fuse sconv_commit +
-            // append_mtp_ctx + f_rnn update + DSpark draft into ONE captured graph per acc in [1..V],
-            // fed by ONE 148-byte H2D copy per rank (eliminates ~212 us eager gap + 11 H2Ds)!
+            // Fast path for B == 1 continuing on lane 0 with CUDA Graphs:
+            //   - Hybrid n-gram hit OR adaptive fallback to Normal (D=0): run 4-kernel
+            //     resolve_only_graphs_[acc-1] (~35 us, ZERO DSpark drafter, async!).
+            //   - DSpark draft (adaptive D_next in [1..draft_tokens_]): run fused
+            //     resolve_draft_graphs_[D_next-1][acc-1] with zero-sync pipelining!
             if (B == 1 && use_cuda_graph_ && cancelled[0] == 0 && terminal[0] == 0 &&
                 lanes[0] == 0) {
                 const int acc = static_cast<int>(accepted_tokens[0]);
@@ -1204,8 +1526,30 @@ public:
                     const std::uint32_t old_seq = st.seq_len;
                     const std::uint32_t new_seq = old_seq + static_cast<std::uint32_t>(acc);
                     const TokenId new_last      = pending_tokens_[static_cast<std::size_t>(acc - 1)];
-                    const int D                 = static_cast<int>(draft_tokens_);
-                    const int blk               = D + 1;
+
+                    for (int i = 0; i < acc; ++i) {
+                        st.ngram.push_token(pending_tokens_[static_cast<std::size_t>(i)]);
+                    }
+                    const float round_ms = st.prev_resolve_ms + pending_decode_ms_;
+                    const bool valid_t   = !(st.prev_resolve_cold || pending_decode_cold_);
+                    const int d_acc      = std::min(pending_acc_drafts_[0], acc - 1);
+                    if (st.draft_from_ngram) {
+                        st.adaptive.observe_ngram(st.last_ngram_match_len, pending_spec_d_, d_acc,
+                                                  round_ms, valid_t);
+                    } else {
+                        st.adaptive.observe_dspark(pending_spec_d_, d_acc, round_ms, valid_t);
+                    }
+
+                    const int max_allowed =
+                        (max_context_ > new_seq + 1)
+                            ? std::min<int>(static_cast<int>(draft_tokens_),
+                                            static_cast<int>(max_context_ - new_seq - 1))
+                            : 0;
+                    std::array<TokenId, 7> tmp_drafts{};
+                    const auto ng =
+                        st.ngram.lookup(max_allowed, st.adaptive.min_ngram_len(), tmp_drafts.data());
+                    const auto dec = st.adaptive.decide_next(ng, max_allowed,
+                                                             /*allow_fallback_to_normal=*/true);
 
                     auto& rm        = pinned_io_->res_draft_meta;
                     rm.commit_lane  = 0;
@@ -1220,47 +1564,92 @@ public:
                     rm.draft_anchor  = new_last;
                     rm.draft_lane    = 0;
                     rm.draft_ctx_len = static_cast<std::int32_t>(new_seq);
-                    for (int s_i = 0; s_i < blk; ++s_i) {
+                    const int blk_next = (!dec.use_ngram && dec.draft_len >= 1) ? (dec.draft_len + 1) : 1;
+                    for (int s_i = 0; s_i < blk_next; ++s_i) {
                         rm.draft_blk_pos[s_i] = static_cast<std::int32_t>(new_seq) + s_i;
                     }
 
                     for (int r = 0; r < tp_; ++r) {
                         auto& rs = ranks_[static_cast<std::size_t>(r)];
                         CUDA_CHECK(cudaSetDevice(rs.dev->device));
-                        ensure_kv_tokens(st.mtp_kv_alloc[static_cast<std::size_t>(r)], new_seq,
-                                         rs.dev->stream);
+                        if (dspark_enabled_) {
+                            ensure_kv_tokens(st.mtp_kv_alloc[static_cast<std::size_t>(r)], new_seq,
+                                             rs.dev->stream);
+                        }
                         CUDA_CHECK(cudaMemcpyAsync(rs.res_draft_meta, &rm,
                                                    sizeof(ResolveDraftMetaPacket),
                                                    cudaMemcpyHostToDevice, rs.dev->stream));
                     }
                     CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
-                    st.seq_len         = new_seq;
-                    st.last_token      = new_last;
-                    st.has_draft       = false;
-                    st.draft_in_flight = false;
+                    st.seq_len           = new_seq;
+                    st.last_token        = new_last;
+                    st.has_draft         = false;
+                    st.draft_in_flight   = false;
+                    st.resolve_in_flight = false;
 
-                    auto& slot              = resolve_draft_graphs_[static_cast<std::size_t>(acc - 1)];
-                    const bool was_captured = slot.captured;
-                    run_graph_or_eager(slot, [&] { run_resolve_and_draft_b1_body(acc); },
-                                       /*allow_split=*/true);
-
-                    auto* h_drafts = pinned_io_->draft_out;
-                    CUDA_CHECK(cudaMemcpyAsync(h_drafts, ranks_[0].dec_meta->token_ids + 1,
-                                               static_cast<std::size_t>(D) * sizeof(std::int32_t),
-                                               cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
-                    if (was_captured && verify_graphs_[0].captured) {
-                        st.has_draft       = true;
-                        st.draft_in_flight = true;
-                    } else {
-                        ranks_[0].dev->synchronize();
-                        for (int step = 0; step < D; ++step) {
-                            st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+                    if (dec.use_ngram && dec.draft_len >= 1) {
+                        for (int k = 0; k < dec.draft_len; ++k) {
+                            st.draft_tokens[static_cast<std::size_t>(k)] =
+                                tmp_drafts[static_cast<std::size_t>(k)];
                         }
-                        st.has_draft = true;
+                        st.active_draft_len     = dec.draft_len;
+                        st.draft_from_ngram     = true;
+                        st.last_ngram_match_len = ng.match_len;
+                        st.has_draft            = true;
+
+                        auto& rslot             = resolve_only_graphs_[static_cast<std::size_t>(acc - 1)];
+                        const bool was_captured = rslot.captured;
+                        run_graph_or_eager(rslot, [&] { run_resolve_only_b1_body(acc); },
+                                           /*allow_split=*/true);
+                        st.resolve_in_flight = true;
+                        st.prev_resolve_cold = !was_captured;
+                    } else if (dec.draft_len == 0) {
+                        st.active_draft_len     = 0;
+                        st.draft_from_ngram     = false;
+                        st.last_ngram_match_len = 0;
+
+                        auto& rslot             = resolve_only_graphs_[static_cast<std::size_t>(acc - 1)];
+                        const bool was_captured = rslot.captured;
+                        run_graph_or_eager(rslot, [&] { run_resolve_only_b1_body(acc); },
+                                           /*allow_split=*/true);
+                        st.resolve_in_flight = true;
+                        st.prev_resolve_cold = !was_captured;
+                    } else {
+                        const int d_next        = dec.draft_len;
+                        st.active_draft_len     = d_next;
+                        st.draft_from_ngram     = false;
+                        st.last_ngram_match_len = 0;
+
+                        auto& slot = resolve_draft_graphs_[static_cast<std::size_t>(d_next - 1)]
+                                                          [static_cast<std::size_t>(acc - 1)];
+                        const bool was_captured = slot.captured;
+                        run_graph_or_eager(slot, [&] { run_resolve_and_draft_b1_body(acc, d_next); },
+                                           /*allow_split=*/true);
+
+                        auto* h_drafts = pinned_io_->draft_out;
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            h_drafts, ranks_[0].dec_meta->token_ids + 1,
+                            static_cast<std::size_t>(d_next) * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
+                        const int next_ctx_bucket = (new_seq >= kLongAttnCtxThreshold) ? 1 : 0;
+                        auto& vslot = verify_graphs_[static_cast<std::size_t>(next_ctx_bucket)][0]
+                                                    [static_cast<std::size_t>(d_next - 1)];
+                        if (was_captured && vslot.captured) {
+                            st.has_draft       = true;
+                            st.draft_in_flight = true;
+                        } else {
+                            ranks_[0].dev->synchronize();
+                            for (int step = 0; step < d_next; ++step) {
+                                st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+                            }
+                            st.has_draft = true;
+                        }
+                        st.prev_resolve_cold = !was_captured;
                     }
 
-                    const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+                    const double dt    = std::chrono::duration<double>(Clock::now() - t0).count();
+                    st.prev_resolve_ms = static_cast<float>(dt * 1000.0);
                     st.timings.decode_seconds += dt;
                     return;
                 }
@@ -1298,7 +1687,9 @@ public:
             std::vector<int> cont_cap_offsets;
             std::vector<int> cont_counts;
             std::vector<std::uint32_t> cont_start_pos;
+            std::vector<std::uint32_t> dspark_lanes;
             continuing_lanes.reserve(static_cast<std::size_t>(B));
+            dspark_lanes.reserve(static_cast<std::size_t>(B));
             for (int b = 0; b < B; ++b) {
                 const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
                 if (cancelled[static_cast<std::size_t>(b)] != 0 ||
@@ -1308,6 +1699,19 @@ public:
                 }
                 auto& st                = lanes_[l];
                 const std::uint32_t acc = accepted_tokens[static_cast<std::size_t>(b)];
+                for (std::uint32_t i = 0; i < acc; ++i) {
+                    st.ngram.push_token(pending_tokens_[static_cast<std::size_t>(b * V + static_cast<int>(i))]);
+                }
+                const float round_ms = st.prev_resolve_ms + pending_decode_ms_;
+                const bool valid_t   = !(st.prev_resolve_cold || pending_decode_cold_);
+                const int d_acc = std::min(pending_acc_drafts_[static_cast<std::size_t>(b)],
+                                           static_cast<int>(acc) - 1);
+                if (st.draft_from_ngram) {
+                    st.adaptive.observe_ngram(st.last_ngram_match_len, pending_spec_d_, d_acc,
+                                              round_ms, valid_t, B);
+                } else {
+                    st.adaptive.observe_dspark(pending_spec_d_, d_acc, round_ms, valid_t, B);
+                }
                 continuing_lanes.push_back(l);
                 cont_cap_offsets.push_back(b * V);
                 cont_counts.push_back(static_cast<int>(acc));
@@ -1321,20 +1725,231 @@ public:
                                                cont_start_pos);
             }
 
-            // 3. Draft next blocks for all continuing lanes in ONE batched DSpark call (Graph captured!)
-            if (!continuing_lanes.empty()) {
-                run_dspark_draft_batch(continuing_lanes);
-                for (const std::uint32_t l : continuing_lanes) { lanes_[l].has_draft = true; }
+            // 3. Coordinate next-round speculative vs Normal decision across continuing lanes!
+            const int B_cont = static_cast<int>(continuing_lanes.size());
+            int d_batch      = 0;
+            if (B_cont == 1) {
+                const std::uint32_t l = continuing_lanes[0];
+                auto& st              = lanes_[l];
+                const int max_allowed =
+                    (max_context_ > st.seq_len + 1)
+                        ? std::min<int>(static_cast<int>(draft_tokens_),
+                                        static_cast<int>(max_context_ - st.seq_len - 1))
+                        : 0;
+                std::array<TokenId, 7> tmp_drafts{};
+                const auto ng =
+                    st.ngram.lookup(max_allowed, st.adaptive.min_ngram_len(), tmp_drafts.data());
+                const auto dec = st.adaptive.decide_next(ng, max_allowed,
+                                                         /*allow_fallback_to_normal=*/true,
+                                                         /*batch_size=*/1);
+                if (dec.use_ngram && dec.draft_len >= 1) {
+                    for (int k = 0; k < dec.draft_len; ++k) {
+                        st.draft_tokens[static_cast<std::size_t>(k)] =
+                            tmp_drafts[static_cast<std::size_t>(k)];
+                    }
+                    st.active_draft_len     = dec.draft_len;
+                    st.draft_from_ngram     = true;
+                    st.last_ngram_match_len = ng.match_len;
+                    st.has_draft            = true;
+                } else if (dec.draft_len >= 1) {
+                    st.active_draft_len     = dec.draft_len;
+                    st.draft_from_ngram     = false;
+                    st.last_ngram_match_len = 0;
+                    dspark_lanes.push_back(l);
+                    d_batch = dec.draft_len;
+                } else {
+                    st.active_draft_len     = 0;
+                    st.draft_from_ngram     = false;
+                    st.last_ngram_match_len = 0;
+                }
+            } else if (B_cont >= 2) {
+                ++batch_spec_coord_.dwell_rounds;
+                batch_spec_coord_.normal_streak = 0;
+                std::array<AdaptiveDraftController*, AdaptiveDraftController::kMaxBatch> ctrls{};
+                std::array<NgramDraftIndex::Match, AdaptiveDraftController::kMaxBatch> ngs{};
+                std::array<std::array<TokenId, 7>, AdaptiveDraftController::kMaxBatch> ng_toks{};
+                std::array<int, AdaptiveDraftController::kMaxBatch> max_al{};
+                for (int i = 0; i < B_cont; ++i) {
+                    auto& st = lanes_[continuing_lanes[static_cast<std::size_t>(i)]];
+                    max_al[static_cast<std::size_t>(i)] =
+                        (max_context_ > st.seq_len + 1)
+                            ? std::min<int>(static_cast<int>(draft_tokens_),
+                                            static_cast<int>(max_context_ - st.seq_len - 1))
+                            : 0;
+                    ctrls[static_cast<std::size_t>(i)] = &st.adaptive;
+                    ngs[static_cast<std::size_t>(i)]   = st.ngram.lookup(
+                        max_al[static_cast<std::size_t>(i)], st.adaptive.min_ngram_len(),
+                        ng_toks[static_cast<std::size_t>(i)].data());
+                }
+                const auto bdec = AdaptiveDraftController::decide_batch(
+                    B_cont, ctrls.data(), ngs.data(), max_al.data(), batch_spec_coord_);
+                d_batch = bdec.draft_len;
+                for (int i = 0; i < B_cont; ++i) {
+                    const std::uint32_t l = continuing_lanes[static_cast<std::size_t>(i)];
+                    auto& st              = lanes_[l];
+                    if (bdec.draft_len >= 1 && bdec.lane_use_ngram[static_cast<std::size_t>(i)]) {
+                        for (int k = 0; k < bdec.draft_len; ++k) {
+                            st.draft_tokens[static_cast<std::size_t>(k)] =
+                                ng_toks[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+                        }
+                        st.active_draft_len     = bdec.draft_len;
+                        st.draft_from_ngram     = true;
+                        st.last_ngram_match_len = ngs[static_cast<std::size_t>(i)].match_len;
+                        st.has_draft            = true;
+                    } else if (bdec.draft_len >= 1) {
+                        st.active_draft_len     = bdec.draft_len;
+                        st.draft_from_ngram     = false;
+                        st.last_ngram_match_len = 0;
+                        dspark_lanes.push_back(l);
+                    } else {
+                        st.active_draft_len     = 0;
+                        st.draft_from_ngram     = false;
+                        st.last_ngram_match_len = 0;
+                    }
+                }
             }
-            if (continuing_lanes.empty()) {
+
+            if (!dspark_lanes.empty() && d_batch >= 1) {
+                run_dspark_draft_batch(dspark_lanes, d_batch);
+                for (const std::uint32_t l : dspark_lanes) {
+                    lanes_[l].active_draft_len = d_batch;
+                    lanes_[l].has_draft        = true;
+                }
+            }
+            if (dspark_lanes.empty()) {
                 ranks_[0].dev->synchronize();
                 if (tp_ == 2) { ranks_[1].dev->synchronize(); }
             }
         } else {
+            // Fast B == 1 lane-0 Normal resolve when MTP is enabled (adaptive D=0 or probe):
+            // keeps MTP KV warm via 3-kernel captured graph (~30 us, async!), checks n-gram
+            // every token, and periodically probes DSpark to re-engage on structured segments.
+            if (mtp_enabled_ && B == 1 && use_cuda_graph_ && cancelled[0] == 0 &&
+                terminal[0] == 0 && lanes[0] == 0 &&
+                lanes_[0].options.sampling.temperature <= 0.0f) {
+                auto& st                    = lanes_[0];
+                const std::uint32_t old_seq = st.seq_len;
+                const std::uint32_t new_seq = old_seq + 1;
+                const TokenId new_last      = pending_tokens_[0];
+
+                st.ngram.push_token(new_last);
+                st.adaptive.observe_normal(st.prev_resolve_ms + pending_decode_ms_,
+                                           !(st.prev_resolve_cold || pending_decode_cold_));
+
+                const int max_allowed =
+                    (max_context_ > new_seq + 1)
+                        ? std::min<int>(static_cast<int>(draft_tokens_),
+                                        static_cast<int>(max_context_ - new_seq - 1))
+                        : 0;
+                std::array<TokenId, 7> tmp_drafts{};
+                const auto ng =
+                    st.ngram.lookup(max_allowed, st.adaptive.min_ngram_len(), tmp_drafts.data());
+                const auto dec = st.adaptive.decide_next(ng, max_allowed,
+                                                         /*allow_fallback_to_normal=*/true);
+
+                auto& rm            = pinned_io_->res_draft_meta;
+                rm.ctx_src_idx[0]   = 0;
+                rm.ctx_pos[0]       = static_cast<std::int32_t>(old_seq);
+                rm.ctx_tok_lanes[0] = 0;
+                rm.ctx_last_src     = 0;
+                rm.ctx_last_dst     = 0;
+                rm.draft_anchor     = new_last;
+                rm.draft_lane       = 0;
+                rm.draft_ctx_len    = static_cast<std::int32_t>(new_seq);
+                const int blk_next  = (!dec.use_ngram && dec.draft_len >= 1) ? (dec.draft_len + 1) : 1;
+                for (int s_i = 0; s_i < blk_next; ++s_i) {
+                    rm.draft_blk_pos[s_i] = static_cast<std::int32_t>(new_seq) + s_i;
+                }
+
+                for (int r = 0; r < tp_; ++r) {
+                    auto& rs = ranks_[static_cast<std::size_t>(r)];
+                    CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                    if (dspark_enabled_) {
+                        ensure_kv_tokens(st.mtp_kv_alloc[static_cast<std::size_t>(r)], new_seq,
+                                         rs.dev->stream);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(rs.res_draft_meta, &rm,
+                                               sizeof(ResolveDraftMetaPacket),
+                                               cudaMemcpyHostToDevice, rs.dev->stream));
+                }
+                CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+
+                st.seq_len           = new_seq;
+                st.last_token        = new_last;
+                st.has_draft         = false;
+                st.draft_in_flight   = false;
+                st.resolve_in_flight = false;
+
+                if (dec.use_ngram && dec.draft_len >= 1) {
+                    for (int k = 0; k < dec.draft_len; ++k) {
+                        st.draft_tokens[static_cast<std::size_t>(k)] =
+                            tmp_drafts[static_cast<std::size_t>(k)];
+                    }
+                    st.active_draft_len     = dec.draft_len;
+                    st.draft_from_ngram     = true;
+                    st.last_ngram_match_len = ng.match_len;
+                    st.has_draft            = true;
+
+                    const bool was_captured = mtp_ctx_normal_b1_graph_.captured;
+                    run_graph_or_eager(mtp_ctx_normal_b1_graph_,
+                                       [&] { run_mtp_ctx_b1_body(1); }, /*allow_split=*/true);
+                    st.resolve_in_flight = true;
+                    st.prev_resolve_cold = !was_captured;
+                } else if (dec.draft_len == 0) {
+                    st.active_draft_len     = 0;
+                    st.draft_from_ngram     = false;
+                    st.last_ngram_match_len = 0;
+
+                    const bool was_captured = mtp_ctx_normal_b1_graph_.captured;
+                    run_graph_or_eager(mtp_ctx_normal_b1_graph_,
+                                       [&] { run_mtp_ctx_b1_body(1); }, /*allow_split=*/true);
+                    st.resolve_in_flight = true;
+                    st.prev_resolve_cold = !was_captured;
+                } else {
+                    // Periodic DSpark probe: update MTP KV + draft in ONE split graph!
+                    const int d_next        = dec.draft_len;
+                    st.active_draft_len     = d_next;
+                    st.draft_from_ngram     = false;
+                    st.last_ngram_match_len = 0;
+
+                    auto& pslot             = normal_probe_draft_graphs_[static_cast<std::size_t>(d_next - 1)];
+                    const bool was_captured = pslot.captured;
+                    run_graph_or_eager(pslot, [&] { run_normal_probe_draft_b1_body(d_next); },
+                                       /*allow_split=*/true);
+                    auto* h_drafts = pinned_io_->draft_out;
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        h_drafts, ranks_[0].dec_meta->token_ids + 1,
+                        static_cast<std::size_t>(d_next) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToHost, ranks_[0].dev->stream));
+                    const int next_ctx_bucket = (new_seq >= kLongAttnCtxThreshold) ? 1 : 0;
+                    auto& vslot = verify_graphs_[static_cast<std::size_t>(next_ctx_bucket)][0]
+                                                [static_cast<std::size_t>(d_next - 1)];
+                    if (was_captured && vslot.captured) {
+                        st.has_draft       = true;
+                        st.draft_in_flight = true;
+                    } else {
+                        ranks_[0].dev->synchronize();
+                        for (int step = 0; step < d_next; ++step) {
+                            st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+                        }
+                        st.has_draft = true;
+                    }
+                    st.prev_resolve_cold = !was_captured;
+                }
+
+                const double dt    = std::chrono::duration<double>(Clock::now() - t0).count();
+                st.prev_resolve_ms = static_cast<float>(dt * 1000.0);
+                st.timings.decode_seconds += dt;
+                return;
+            }
+
             std::vector<std::uint32_t> mtp_lanes;
             std::vector<int> mtp_offsets;
             std::vector<int> mtp_counts;
             std::vector<std::uint32_t> mtp_starts;
+            std::vector<std::uint32_t> probe_lanes;
+            int probe_d          = 0;
+            bool all_greedy_cont = true;
             for (int b = 0; b < B; ++b) {
                 const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
                 if (cancelled[static_cast<std::size_t>(b)] != 0 ||
@@ -1352,15 +1967,109 @@ public:
                 st.seq_len += 1;
                 st.last_token = pending_tokens_[static_cast<std::size_t>(b)];
                 st.has_draft  = false;
+                if (st.options.sampling.temperature > 0.0f) {
+                    all_greedy_cont = false;
+                } else if (mtp_enabled_) {
+                    st.ngram.push_token(st.last_token);
+                    st.adaptive.observe_normal(st.prev_resolve_ms + pending_decode_ms_,
+                                               !(st.prev_resolve_cold || pending_decode_cold_), B);
+                }
             }
             if (mtp_enabled_ && !mtp_lanes.empty()) {
                 append_mtp_ctx_from_caps_batch(mtp_lanes, mtp_offsets, mtp_counts, mtp_starts);
+            }
+            if (mtp_enabled_ && all_greedy_cont && !mtp_lanes.empty()) {
+                const int B_cont = static_cast<int>(mtp_lanes.size());
+                if (B_cont == 1) {
+                    const std::uint32_t l = mtp_lanes[0];
+                    auto& st              = lanes_[l];
+                    const int max_allowed =
+                        (max_context_ > st.seq_len + 1)
+                            ? std::min<int>(static_cast<int>(draft_tokens_),
+                                            static_cast<int>(max_context_ - st.seq_len - 1))
+                            : 0;
+                    std::array<TokenId, 7> tmp_drafts{};
+                    const auto ng = st.ngram.lookup(max_allowed, st.adaptive.min_ngram_len(),
+                                                    tmp_drafts.data());
+                    const auto dec = st.adaptive.decide_next(ng, max_allowed,
+                                                             /*allow_fallback_to_normal=*/true,
+                                                             /*batch_size=*/1);
+                    if (dec.use_ngram && dec.draft_len >= 1) {
+                        for (int k = 0; k < dec.draft_len; ++k) {
+                            st.draft_tokens[static_cast<std::size_t>(k)] =
+                                tmp_drafts[static_cast<std::size_t>(k)];
+                        }
+                        st.active_draft_len     = dec.draft_len;
+                        st.draft_from_ngram     = true;
+                        st.last_ngram_match_len = ng.match_len;
+                        st.has_draft            = true;
+                    } else if (dec.draft_len >= 1) {
+                        probe_lanes.push_back(l);
+                        probe_d = dec.draft_len;
+                    } else {
+                        st.active_draft_len = 0;
+                    }
+                } else {
+                    ++batch_spec_coord_.normal_streak;
+                    ++batch_spec_coord_.dwell_rounds;
+                    std::array<AdaptiveDraftController*, AdaptiveDraftController::kMaxBatch> ctrls{};
+                    std::array<NgramDraftIndex::Match, AdaptiveDraftController::kMaxBatch> ngs{};
+                    std::array<std::array<TokenId, 7>, AdaptiveDraftController::kMaxBatch> ng_toks{};
+                    std::array<int, AdaptiveDraftController::kMaxBatch> max_al{};
+                    for (int i = 0; i < B_cont; ++i) {
+                        auto& st = lanes_[mtp_lanes[static_cast<std::size_t>(i)]];
+                        max_al[static_cast<std::size_t>(i)] =
+                            (max_context_ > st.seq_len + 1)
+                                ? std::min<int>(static_cast<int>(draft_tokens_),
+                                                static_cast<int>(max_context_ - st.seq_len - 1))
+                                : 0;
+                        ctrls[static_cast<std::size_t>(i)] = &st.adaptive;
+                        ngs[static_cast<std::size_t>(i)]   = st.ngram.lookup(
+                            max_al[static_cast<std::size_t>(i)], st.adaptive.min_ngram_len(),
+                            ng_toks[static_cast<std::size_t>(i)].data());
+                    }
+                    const auto bdec = AdaptiveDraftController::decide_batch(
+                        B_cont, ctrls.data(), ngs.data(), max_al.data(), batch_spec_coord_);
+                    probe_d = bdec.draft_len;
+                    for (int i = 0; i < B_cont; ++i) {
+                        const std::uint32_t l = mtp_lanes[static_cast<std::size_t>(i)];
+                        auto& st              = lanes_[l];
+                        if (bdec.draft_len >= 1 &&
+                            bdec.lane_use_ngram[static_cast<std::size_t>(i)]) {
+                            for (int k = 0; k < bdec.draft_len; ++k) {
+                                st.draft_tokens[static_cast<std::size_t>(k)] =
+                                    ng_toks[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)];
+                            }
+                            st.active_draft_len     = bdec.draft_len;
+                            st.draft_from_ngram     = true;
+                            st.last_ngram_match_len = ngs[static_cast<std::size_t>(i)].match_len;
+                            st.has_draft            = true;
+                        } else if (bdec.draft_len >= 1) {
+                            probe_lanes.push_back(l);
+                        } else {
+                            st.active_draft_len = 0;
+                        }
+                    }
+                }
+            }
+            if (!probe_lanes.empty() && probe_d >= 1) {
+                run_dspark_draft_batch(probe_lanes, probe_d);
+                for (const std::uint32_t l : probe_lanes) {
+                    lanes_[l].active_draft_len     = probe_d;
+                    lanes_[l].draft_from_ngram     = false;
+                    lanes_[l].last_ngram_match_len = 0;
+                    lanes_[l].has_draft            = true;
+                }
             }
         }
 
         const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
         for (const std::uint32_t l : lanes) {
-            if (lanes_[l].active) { lanes_[l].timings.decode_seconds += dt; }
+            if (lanes_[l].active) {
+                lanes_[l].prev_resolve_ms   = static_cast<float>(dt * 1000.0);
+                lanes_[l].prev_resolve_cold = false;
+                lanes_[l].timings.decode_seconds += dt;
+            }
         }
     }
 
@@ -1382,7 +2091,7 @@ public:
         out.max_context              = max_context_;
         out.effective_max_context    = kMaxContextNative;
         out.kv_capacity              = plan_.spec.main_page_groups * static_cast<std::uint32_t>(kPagedKVPageSize);
-        out.kv_cache                 = KvCacheStorage::BFloat16;
+        out.kv_cache                 = plan_.spec.kv_cache;
         out.sequence.capacity_bytes  = plan_.seq_regions.total_bytes;
         out.sequence.used_bytes      = plan_.seq_regions.total_bytes;
         out.sequence.peak_used_bytes = plan_.seq_regions.total_bytes;
@@ -1417,6 +2126,12 @@ private:
         bool prefilling         = false;
         bool has_draft          = false;
         bool draft_in_flight    = false;
+        bool resolve_in_flight  = false;
+        int active_draft_len    = 0;
+        bool draft_from_ngram   = false;
+        int last_ngram_match_len = 0;
+        float prev_resolve_ms   = 0.0f;
+        bool prev_resolve_cold  = false;
         std::vector<TokenId> prompt_tokens;
         runtime::ResolvedExecutionOptions options;
         std::uint32_t reserved_pages = 0;
@@ -1426,50 +2141,82 @@ private:
         std::array<TokenId, 7> draft_tokens{};
         std::array<PagedKVAllocation, 2> kv_alloc{};
         std::array<PagedKVAllocation, 2> mtp_kv_alloc{};
+        NgramDraftIndex ngram;
+        AdaptiveDraftController adaptive;
         GenerationTimings timings;
         SpeculativeStats spec_stats;
     };
 
     void flush_in_flight_draft(LaneState& st) {
-        if (!st.draft_in_flight) { return; }
+        if (!st.draft_in_flight && !st.resolve_in_flight) { return; }
         ranks_[0].dev->synchronize();
-        const auto* h_drafts = pinned_io_->draft_out;
-        for (int step = 0; step < static_cast<int>(draft_tokens_); ++step) {
-            st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+        if (tp_ == 2) { ranks_[1].dev->synchronize(); }
+        if (st.draft_in_flight) {
+            const auto* h_drafts = pinned_io_->draft_out;
+            const int d_cnt      = std::clamp(st.active_draft_len, 0, static_cast<int>(draft_tokens_));
+            for (int step = 0; step < d_cnt; ++step) {
+                st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step];
+            }
         }
-        st.draft_in_flight = false;
+        st.draft_in_flight   = false;
+        st.resolve_in_flight = false;
     }
 
     void clear_lane(std::uint32_t lane) noexcept {
         if (lane >= max_concurrency_) { return; }
         auto& st = lanes_[lane];
-        if (st.draft_in_flight) {
+        if (st.draft_in_flight || st.resolve_in_flight) {
             try {
                 flush_in_flight_draft(st);
             } catch (...) {
-                st.draft_in_flight = false;
+                st.draft_in_flight   = false;
+                st.resolve_in_flight = false;
             }
         }
         for (int r = 0; r < tp_; ++r) {
             st.kv_alloc[static_cast<std::size_t>(r)].release();
             st.mtp_kv_alloc[static_cast<std::size_t>(r)].release();
         }
-        st.active          = false;
-        st.prefilling      = false;
-        st.has_draft       = false;
-        st.draft_in_flight = false;
+        st.active               = false;
+        st.prefilling           = false;
+        st.has_draft            = false;
+        st.draft_in_flight      = false;
+        st.resolve_in_flight    = false;
+        st.active_draft_len     = 0;
+        st.draft_from_ngram     = false;
+        st.last_ngram_match_len = 0;
+        st.prev_resolve_ms      = 0.0f;
+        st.prev_resolve_cold    = false;
         st.prompt_tokens.clear();
+        st.ngram.reset();
         st.prefill_cursor = 0;
         st.seq_len        = 0;
+        bool any_active   = false;
+        for (const auto& l : lanes_) {
+            if (l.active) {
+                any_active = true;
+                break;
+            }
+        }
+        if (!any_active) { batch_spec_coord_.reset(); }
     }
 
     ops::Inkling2KvTarget make_kv_target(const RankState& rs, int il) const noexcept {
         ops::Inkling2KvTarget kv{};
         const int gidx = global_layer_index(il);
         if (gidx >= 0) {
-            kv.is_local          = false;
-            kv.paged_k           = rs.main_kv->plane(static_cast<std::size_t>(gidx * 2 + 0)).data;
-            kv.paged_v           = rs.main_kv->plane(static_cast<std::size_t>(gidx * 2 + 1)).data;
+            kv.is_local = false;
+            if (plan_.spec.kv_cache == KvCacheStorage::Int8Group64) {
+                kv.is_int8        = true;
+                kv.paged_k        = rs.main_kv->plane(static_cast<std::size_t>(gidx * 4 + 0)).data;
+                kv.paged_k_scales = rs.main_kv->plane(static_cast<std::size_t>(gidx * 4 + 1)).data;
+                kv.paged_v        = rs.main_kv->plane(static_cast<std::size_t>(gidx * 4 + 2)).data;
+                kv.paged_v_scales = rs.main_kv->plane(static_cast<std::size_t>(gidx * 4 + 3)).data;
+            } else {
+                kv.is_int8 = false;
+                kv.paged_k = rs.main_kv->plane(static_cast<std::size_t>(gidx * 2 + 0)).data;
+                kv.paged_v = rs.main_kv->plane(static_cast<std::size_t>(gidx * 2 + 1)).data;
+            }
             kv.block_tables      = static_cast<const std::int32_t*>(rs.main_kv->block_tables().data);
             kv.max_logical_pages = static_cast<std::int32_t>(rs.main_kv->logical_page_capacity());
         } else {
@@ -1477,7 +2224,7 @@ private:
             kv.is_local    = true;
             kv.ring_k      = rs.swa_k[static_cast<std::size_t>(lidx)].data;
             kv.ring_v      = rs.swa_v[static_cast<std::size_t>(lidx)].data;
-            kv.ring_cap    = kSwaRingCap;
+            kv.ring_cap    = plan_.seq_regions.swa_ring_cap;
         }
         return kv;
     }
@@ -1495,8 +2242,18 @@ private:
             kv.is_local    = true;
             kv.ring_k      = rs.mtp_swa_k[static_cast<std::size_t>(lidx)].data;
             kv.ring_v      = rs.mtp_swa_v[static_cast<std::size_t>(lidx)].data;
-            kv.ring_cap    = kSwaRingCap;
+            kv.ring_cap    = plan_.seq_regions.swa_ring_cap;
         }
+        return kv;
+    }
+
+    ops::Inkling2KvTarget make_dflash_kv_target(const RankState& rs,
+                                                int dflash_layer) const noexcept {
+        ops::Inkling2KvTarget kv{};
+        kv.is_local = true;
+        kv.ring_k   = rs.dflash_swa_k[static_cast<std::size_t>(dflash_layer)].data;
+        kv.ring_v   = rs.dflash_swa_v[static_cast<std::size_t>(dflash_layer)].data;
+        kv.ring_cap = plan_.seq_regions.dflash_swa_ring_cap;
         return kv;
     }
 
@@ -1509,7 +2266,7 @@ private:
     // ---- Complete 48-logical-layer forward pass (Prefill / Decode / Verify) ----
     // Capturable cleanly into a single cross-device CUDA Graph when mode is Decode or Verify!
     void run_forward_body(ForwardMode mode, int batch_size, int q_per_lane, int prefill_lane,
-                          int prefill_start_pos, bool capture_mtp) {
+                          int prefill_start_pos, bool capture_mtp, bool prefer_qhead = false) {
         const int T = (mode == ForwardMode::Prefill) ? q_per_lane : (batch_size * q_per_lane);
         const std::size_t lane_sconv_stride = plan_.seq_regions.lane_sconv_floats;
 
@@ -1750,20 +2507,28 @@ private:
                                                      *v_src_proj, lw.v_proj, v_t, s, kv_write_ptr);
                 }
 
+                // Out-of-place K/V sconv staging into currently-free attn_out / moe_out enables
+                // full 2D-parallel FIR prefill across all 80 SMs (zero extra memory)!
+                Tensor k_pro_t = k_t;
+                Tensor v_pro_t = v_t;
                 if (mode == ForwardMode::Prefill) {
+                    k_pro_t        = slice_t(rs.attn_out, kv_n);
+                    v_pro_t        = slice_t(rs.moe_out, kv_n);
                     float* lane_st = sconv_base + static_cast<std::size_t>(prefill_lane) * lane_sconv_stride;
                     if (is_local) {
-                        ops::inkling2_sconv_static_prefill(k_t, lw.k_sconv, lane_st + k_off, k_t, nullptr, s);
-                        ops::inkling2_sconv_static_prefill(v_t, lw.v_sconv, lane_st + v_off, v_t, nullptr, s);
+                        ops::inkling2_sconv_static_prefill(k_t, lw.k_sconv, lane_st + k_off, k_pro_t,
+                                                           nullptr, s);
+                        ops::inkling2_sconv_static_prefill(v_t, lw.v_sconv, lane_st + v_off, v_pro_t,
+                                                           nullptr, s);
                     } else {
                         ops::inkling2_bf16_linear_pair(*k_src_proj, lw.k_sconv_proj, k_dyn_t,
                                                        *v_src_proj, lw.v_sconv_proj, v_dyn_t, s);
                         ops::inkling2_sconv_dynamic_prefill(k_t, k_dyn_t, lw.k_sconv,
                                                             rs.model->num_kv_heads, lane_st + k_off,
-                                                            k_t, s);
+                                                            k_pro_t, s);
                         ops::inkling2_sconv_dynamic_prefill(v_t, v_dyn_t, lw.v_sconv,
                                                             rs.model->num_kv_heads, lane_st + v_off,
-                                                            v_t, s);
+                                                            v_pro_t, s);
                     }
                 }
 
@@ -1775,10 +2540,11 @@ private:
                 Tensor rb_t(rs.rel_bias_f32.data, DType::FP32,
                             {kRelExtent, rs.model->num_q_heads, T});
                 if (!fuse_qkv_kv_and_attn) {
-                    ops::inkling2_attn_prologue(qgrs_t, k_t, v_t, lw.q_clip_scale, lw.rel_clip_scale,
-                                                lw.rel_logits_proj, positions, tok_lanes, T,
-                                                rs.model->num_q_heads, rs.model->num_kv_heads, kv,
-                                                is_local, kQkClipThreshold, kRelClipThreshold,
+                    ops::inkling2_attn_prologue(qgrs_t, k_pro_t, v_pro_t, lw.q_clip_scale,
+                                                lw.rel_clip_scale, lw.rel_logits_proj, positions,
+                                                tok_lanes, T, rs.model->num_q_heads,
+                                                rs.model->num_kv_heads, kv, is_local,
+                                                kQkClipThreshold, kRelClipThreshold,
                                                 kLogScalingFloor, kLogScalingAlpha, kRmsNormEps,
                                                 q_clip_t, rb_t, s, fused_sconv_ptr);
                 }
@@ -1805,8 +2571,8 @@ private:
                     ops::inkling2_attn_decode_verify(
                         q_clip_t, qgrs_t, rb_t, kv, batch_lanes, positions, batch_size, q_per_lane,
                         rs.model->num_q_heads, rs.model->num_kv_heads, kSwaWindow,
-                        static_cast<float*>(rs.split_scratch.data), 16, aval_t, s,
-                        rs.attn_split_done, fused_pro_ptr);
+                        static_cast<float*>(rs.split_scratch.data), (T <= 8 ? 32 : 16), aval_t, s,
+                        rs.attn_split_done, fused_pro_ptr, prefer_qhead);
                 }
 
                 // O projection (row-parallel); fused directly with TP2 AR+SConv at T in [1..4] when qualified
@@ -2166,8 +2932,12 @@ private:
             outs[r] = Tensor(rs.round_winner_ids.data, DType::I32, {num_rows});
 
             // Fused unembed + exact monotonic softcap argmax (zero FP32 logits written for ALL T!)
+            const Tensor* oh_scales =
+                (rs.model->output_head_scales.data != nullptr) ? &rs.model->output_head_scales
+                                                               : nullptr;
             ops::inkling2_unembed_project(h_in, rs.model->output_head, kFinalLogitSoftcap,
-                                          rs.model->valid_rows, nullptr, &vals[r], &ids[r], s);
+                                          rs.model->valid_rows, nullptr, &vals[r], &ids[r], s,
+                                          oh_scales);
             if (tp_ == 1) {
                 CUDA_CHECK(cudaMemcpyAsync(outs[0].data, ids[0].data,
                                            static_cast<std::size_t>(num_rows) * sizeof(std::int32_t),
@@ -2210,8 +2980,12 @@ private:
             bf16_shards[r] = Tensor(rs.logits_shard_bf16.data, DType::BF16,
                                     {rs.model->vocab_rows, num_rows});
             // Direct BF16 fused softcap + valid-cols mask (zero FP32 HBM round-trip, zero cast!)
+            const Tensor* oh_scales =
+                (rs.model->output_head_scales.data != nullptr) ? &rs.model->output_head_scales
+                                                               : nullptr;
             ops::inkling2_unembed_project(h_in, rs.model->output_head, kFinalLogitSoftcap,
-                                          rs.model->valid_rows, &bf16_shards[r], nullptr, nullptr, s);
+                                          rs.model->valid_rows, &bf16_shards[r], nullptr, nullptr, s,
+                                          oh_scales);
         }
 
         Tensor full_logits(ranks_[0].logits_full_bf16.data, DType::BF16, {kPaddedVocabSize, num_rows});
@@ -2282,10 +3056,71 @@ private:
         ranks_[0].dev->synchronize();
     }
 
+    // ---- Append `count` target captures starting at `cap_offset` in mtp_target_caps into lane's DFlash2 KV ----
+    void append_dflash_ctx_from_caps(std::uint32_t lane, int cap_offset, int count,
+                                     std::uint32_t start_pos) {
+        if (!dflash_enabled_ || count <= 0) { return; }
+        std::vector<std::int32_t> h_pos(static_cast<std::size_t>(count));
+        std::vector<std::int32_t> h_lanes(static_cast<std::size_t>(count),
+                                          static_cast<std::int32_t>(lane));
+        for (int i = 0; i < count; ++i) {
+            h_pos[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(start_pos) + i;
+        }
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos.data(),
+                                       h_pos.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                       s));
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_lanes.data(),
+                                       h_lanes.size() * sizeof(std::int32_t),
+                                       cudaMemcpyHostToDevice, s));
+
+            Tensor flat_caps(static_cast<std::byte*>(rs.mtp_target_caps.data) +
+                                 static_cast<std::size_t>(cap_offset) * 4 * kHiddenSize * 2,
+                             DType::BF16, {4 * kHiddenSize, count});
+            Tensor ctx_h(rs.dflash_ctx_h.data, DType::BF16, {kHiddenSize, count});
+            ops::inkling2_bf16_linear(flat_caps, rs.model->dflash.fc, ctx_h, s);
+            ops::inkling2_rmsnorm(ctx_h, &rs.model->dflash.hidden_norm, ctx_h, kRmsNormEps, s);
+
+            const std::int32_t kv2_dim    = 2 * rs.model->num_kv_heads * kDFlashHeadDim;
+            const std::size_t kv_ctx_bytes =
+                static_cast<std::size_t>(count) * static_cast<std::size_t>(kv2_dim) * 2;
+            auto* kv_base = static_cast<std::byte*>(rs.dflash_kv_ctx.data);
+            std::array<Tensor, kDFlashNumLayers> kv_ctx{};
+            const Tensor* kv_ptrs[kDFlashNumLayers]{};
+            const Tensor* kn_ptrs[kDFlashNumLayers]{};
+            ops::Inkling2KvTarget kvt[kDFlashNumLayers]{};
+            for (int li = 0; li < kDFlashNumLayers; ++li) {
+                kv_ctx[static_cast<std::size_t>(li)] = Tensor(
+                    kv_base + static_cast<std::size_t>(li) * kv_ctx_bytes, DType::BF16,
+                    {kv2_dim, count});
+                kv_ptrs[li] = &kv_ctx[static_cast<std::size_t>(li)];
+                kn_ptrs[li] = &rs.model->dflash.layers[static_cast<std::size_t>(li)].k_norm;
+                kvt[li]     = make_dflash_kv_target(rs, li);
+            }
+            const auto& dl = rs.model->dflash.layers;
+            ops::inkling2_bf16_linear_5way(
+                ctx_h, dl[0].kv_proj, kv_ctx[0], ctx_h, dl[1].kv_proj, kv_ctx[1], ctx_h,
+                dl[2].kv_proj, kv_ctx[2], ctx_h, dl[3].kv_proj, kv_ctx[3], ctx_h, dl[4].kv_proj,
+                kv_ctx[4], s);
+            ops::inkling2_dflash_ctx_kv_write_5(
+                kv_ptrs, kn_ptrs, kvt, static_cast<const std::int32_t*>(rs.round_positions.data),
+                static_cast<const std::int32_t*>(rs.round_tok_lanes.data), count,
+                rs.model->num_kv_heads, kDFlashRopeTheta, kRmsNormEps, s);
+        }
+        CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+    }
+
     // ---- Append `count` target captures starting at `cap_offset` in mtp_target_caps into lane's MTP KV ----
     void append_mtp_ctx_from_caps(std::uint32_t lane, int cap_offset, int count,
                                   std::uint32_t start_pos) {
         if (!mtp_enabled_ || count <= 0) { return; }
+        if (dflash_enabled_) {
+            append_dflash_ctx_from_caps(lane, cap_offset, count, start_pos);
+            return;
+        }
         std::vector<std::int32_t> h_pos(static_cast<std::size_t>(count));
         std::vector<std::int32_t> h_lanes(static_cast<std::size_t>(count),
                                           static_cast<std::int32_t>(lane));
@@ -2339,12 +3174,108 @@ private:
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
     }
 
+    // ---- Batched append of accepted target captures for multiple continuing lanes (DFlash2) ----
+    void append_dflash_ctx_from_caps_batch(const std::vector<std::uint32_t>& lanes,
+                                           const std::vector<int>& cap_offsets,
+                                           const std::vector<int>& counts,
+                                           const std::vector<std::uint32_t>& start_positions) {
+        if (!dflash_enabled_ || lanes.empty()) { return; }
+        const int num_lanes = static_cast<int>(lanes.size());
+        int total_count     = 0;
+        for (int i = 0; i < num_lanes; ++i) { total_count += counts[static_cast<std::size_t>(i)]; }
+        if (total_count <= 0) { return; }
+
+        const bool use_pinned = (total_count <= PinnedRoundIO::kMaxT);
+        std::vector<std::int32_t> v_src_idx, v_pos, v_tok_lanes;
+        std::int32_t* h_src_idx   = nullptr;
+        std::int32_t* h_pos       = nullptr;
+        std::int32_t* h_tok_lanes = nullptr;
+        if (use_pinned) {
+            h_src_idx   = pinned_io_->ctx_src_idx;
+            h_pos       = pinned_io_->ctx_pos;
+            h_tok_lanes = pinned_io_->ctx_tok_lanes;
+        } else {
+            v_src_idx.resize(static_cast<std::size_t>(total_count));
+            v_pos.resize(static_cast<std::size_t>(total_count));
+            v_tok_lanes.resize(static_cast<std::size_t>(total_count));
+            h_src_idx   = v_src_idx.data();
+            h_pos       = v_pos.data();
+            h_tok_lanes = v_tok_lanes.data();
+        }
+
+        int n_tok = 0;
+        for (int b = 0; b < num_lanes; ++b) {
+            const std::uint32_t l  = lanes[static_cast<std::size_t>(b)];
+            const int cap_off      = cap_offsets[static_cast<std::size_t>(b)];
+            const int cnt          = counts[static_cast<std::size_t>(b)];
+            const std::uint32_t sp = start_positions[static_cast<std::size_t>(b)];
+            for (int i = 0; i < cnt; ++i) {
+                h_src_idx[n_tok]   = cap_off + i;
+                h_pos[n_tok]       = static_cast<std::int32_t>(sp) + i;
+                h_tok_lanes[n_tok] = static_cast<std::int32_t>(l);
+                ++n_tok;
+            }
+        }
+
+        const std::size_t tok_bytes = static_cast<std::size_t>(n_tok) * sizeof(std::int32_t);
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_mtp_src_idx.data, h_src_idx, tok_bytes,
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_pos, tok_bytes,
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(rs.round_tok_lanes.data, h_tok_lanes, tok_bytes,
+                                       cudaMemcpyHostToDevice, s));
+
+            Tensor flat_caps(rs.dflash_flat_caps.data, DType::BF16, {4 * kHiddenSize, n_tok});
+            Tensor ctx_h(rs.dflash_ctx_h.data, DType::BF16, {kHiddenSize, n_tok});
+            ops::inkling2_dflash_gather_caps(
+                rs.mtp_target_caps, static_cast<const std::int32_t*>(rs.round_mtp_src_idx.data),
+                n_tok, flat_caps, s);
+            ops::inkling2_bf16_linear(flat_caps, rs.model->dflash.fc, ctx_h, s);
+            ops::inkling2_rmsnorm(ctx_h, &rs.model->dflash.hidden_norm, ctx_h, kRmsNormEps, s);
+
+            const std::int32_t kv2_dim    = 2 * rs.model->num_kv_heads * kDFlashHeadDim;
+            const std::size_t kv_ctx_bytes =
+                static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(kv2_dim) * 2;
+            auto* kv_base = static_cast<std::byte*>(rs.dflash_kv_ctx.data);
+            std::array<Tensor, kDFlashNumLayers> kv_ctx{};
+            const Tensor* kv_ptrs[kDFlashNumLayers]{};
+            const Tensor* kn_ptrs[kDFlashNumLayers]{};
+            ops::Inkling2KvTarget kvt[kDFlashNumLayers]{};
+            for (int li = 0; li < kDFlashNumLayers; ++li) {
+                kv_ctx[static_cast<std::size_t>(li)] = Tensor(
+                    kv_base + static_cast<std::size_t>(li) * kv_ctx_bytes, DType::BF16,
+                    {kv2_dim, n_tok});
+                kv_ptrs[li] = &kv_ctx[static_cast<std::size_t>(li)];
+                kn_ptrs[li] = &rs.model->dflash.layers[static_cast<std::size_t>(li)].k_norm;
+                kvt[li]     = make_dflash_kv_target(rs, li);
+            }
+            const auto& dl = rs.model->dflash.layers;
+            ops::inkling2_bf16_linear_5way(
+                ctx_h, dl[0].kv_proj, kv_ctx[0], ctx_h, dl[1].kv_proj, kv_ctx[1], ctx_h,
+                dl[2].kv_proj, kv_ctx[2], ctx_h, dl[3].kv_proj, kv_ctx[3], ctx_h, dl[4].kv_proj,
+                kv_ctx[4], s);
+            ops::inkling2_dflash_ctx_kv_write_5(
+                kv_ptrs, kn_ptrs, kvt, static_cast<const std::int32_t*>(rs.round_positions.data),
+                static_cast<const std::int32_t*>(rs.round_tok_lanes.data), n_tok,
+                rs.model->num_kv_heads, kDFlashRopeTheta, kRmsNormEps, s);
+        }
+        CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+    }
+
     // ---- Batched append of accepted target captures for multiple continuing lanes in ONE GPU pass ----
     void append_mtp_ctx_from_caps_batch(const std::vector<std::uint32_t>& lanes,
                                         const std::vector<int>& cap_offsets,
                                         const std::vector<int>& counts,
                                         const std::vector<std::uint32_t>& start_positions) {
         if (!mtp_enabled_ || lanes.empty()) { return; }
+        if (dflash_enabled_) {
+            append_dflash_ctx_from_caps_batch(lanes, cap_offsets, counts, start_positions);
+            return;
+        }
         const int num_lanes = static_cast<int>(lanes.size());
         int total_count     = 0;
         for (int i = 0; i < num_lanes; ++i) { total_count += counts[static_cast<std::size_t>(i)]; }
@@ -2466,12 +3397,11 @@ private:
     }
 
     // ---- DSpark Draft Block (3-layer non-causal MTP + D folded Markov steps) ----
-    // Fully CUDA-Graph-capturable per batch size B!
+    // Fully CUDA-Graph-capturable per (batch size B, active draft length D)!
     // When `use_resolve_meta` is true (B == 1, lane 0 fused resolve+draft), reads metadata from
     // `rs.res_draft_meta` and uses `rs.mtp_f_rnn` directly (zero extra H2D/D2D copies!).
-    void run_dspark_draft_body(int B, bool use_resolve_meta = false) {
-        const int D     = static_cast<int>(draft_tokens_);
-        const int blk   = D + 1; // block_size = 1 anchor + D drafts (e.g. 8)
+    void run_dspark_draft_body(int B, int D, bool use_resolve_meta = false) {
+        const int blk   = D + 1; // block_size = 1 anchor + D drafts (e.g. 2..8)
         const int blk_T = B * blk;
         const int drf_T = B * D;
 
@@ -2655,7 +3585,11 @@ private:
 
             ops::inkling2_mtp_final_norm_extract_zero(h_t, rs.model->mtp.final_norm, kRmsNormEps, B,
                                                       blk, draft_h, st_slot0, s);
-            ops::inkling2_bf16_linear(draft_h, rs.model->output_head, base_log, s);
+            const Tensor* oh_scales =
+                (rs.model->output_head_scales.data != nullptr) ? &rs.model->output_head_scales
+                                                               : nullptr;
+            ops::inkling2_bf16_linear(draft_h, rs.model->output_head, base_log, s, nullptr, nullptr,
+                                      oh_scales);
         }
 
         // 4. Autoregressive Folded Markov RNN (D steps: 0 .. D-1) using fused ping-pong step!
@@ -2735,22 +3669,291 @@ private:
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
     }
 
-    // ---- Fused B == 1 lane-0 Resolve + DSpark Draft Body (Graph-captured per accepted count `acc`) ----
-    void run_resolve_and_draft_b1_body(int acc) {
+    // ---- Inkling-2-Mini-DFlash2 Draft Block (5-layer SWA-2048 + 2-tap Dynamic Conv + Candidate Selector) ----
+    // Fully Split-Graph-capturable (zero cross-GPU cudaEvents under TP2 P2P!) per (B, D).
+    void run_dflash2_draft_body(int B, int D, bool use_resolve_meta = false) {
+        const int blk      = D + 1;
+        const int blk_T    = B * blk;
+        const int drf_T    = B * D;
+        const int df_num_q = kDFlashNumQHeads / tp_;
+        const int df_q_dim = df_num_q * kDFlashHeadDim;
+
+        std::array<Tensor, 2> anchor_pair{}, ar_b_pair{}, ar_pair{}, attn_pair{}, mlp_pair{};
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            anchor_pair[r] = Tensor(rs.mtp_anchor_emb.data, DType::BF16, {kHiddenSize, B});
+            ar_b_pair[r]   = Tensor(rs.ar_staging.data, DType::BF16, {kHiddenSize, B});
+            ar_pair[r]     = Tensor(rs.ar_staging.data, DType::BF16, {kHiddenSize, blk_T});
+            attn_pair[r]   = Tensor(rs.mtp_attn_out.data, DType::BF16, {kHiddenSize, blk_T});
+            mlp_pair[r]    = Tensor(rs.mtp_mlp_out.data, DType::BF16, {kHiddenSize, blk_T});
+        }
+
+        // 1. Target anchor embedding + AllReduce + embed_norm -> build block [anchor, mask(200056), ...]
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            void* anchor_ptr = use_resolve_meta
+                                   ? static_cast<void*>(&rs.res_draft_meta->draft_anchor)
+                                   : rs.round_anchor_ids.data;
+            Tensor aids(anchor_ptr, DType::I32, {B});
+            ops::inkling2_embed_gather_shard(aids, rs.model->embed, rs.model->vocab_off,
+                                             rs.model->vocab_rows, anchor_pair[r], s);
+        }
+        allreduce_bf16(anchor_pair, ar_b_pair);
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            ops::inkling2_rmsnorm(anchor_pair[r], &rs.model->embed_norm, anchor_pair[r],
+                                  kRmsNormEps, s);
+            Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+            ops::inkling2_mtp_build_block_embed(anchor_pair[r], rs.dflash_mask_embed, B, blk, h_t,
+                                                s);
+        }
+
+        // 2. Five DFlash2 transformer layers (all SWA-2048 with 2-tap dynamic grouped conv)
+        for (int li = 0; li < kDFlashNumLayers; ++li) {
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                const auto& dl = rs.model->dflash.layers[static_cast<std::size_t>(li)];
+                cudaStream_t s = rs.dev->stream;
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+
+                const std::int32_t kv2_dim = 2 * rs.model->num_kv_heads * kDFlashHeadDim;
+                Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor norm_t(rs.mtp_norm.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor cdyn_t(rs.dflash_conv_dyn.data, DType::BF16, {kDFlashConvProjRows, blk_T});
+                Tensor cin_t(rs.dflash_conv_in.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor q_raw_t(rs.dflash_q_raw.data, DType::BF16, {df_q_dim, blk_T});
+                Tensor kv_raw_t(rs.dflash_kv_raw.data, DType::BF16, {kv2_dim, blk_T});
+                Tensor q_t(rs.dflash_q.data, DType::BF16, {kDFlashHeadDim, df_num_q, blk_T});
+                Tensor kb_t(rs.mtp_kb.data, DType::BF16,
+                            {kDFlashHeadDim, rs.model->num_kv_heads, blk_T});
+                Tensor vb_t(rs.mtp_vb.data, DType::BF16,
+                            {kDFlashHeadDim, rs.model->num_kv_heads, blk_T});
+                Tensor aval_t(rs.dflash_attn_val.data, DType::BF16, {df_q_dim, blk_T});
+
+                const auto* blk_pos_ptr =
+                    use_resolve_meta ? rs.res_draft_meta->draft_blk_pos
+                                     : static_cast<const std::int32_t*>(rs.round_positions.data);
+                const auto* batch_lane_ptr =
+                    use_resolve_meta ? &rs.res_draft_meta->draft_lane
+                                     : static_cast<const std::int32_t*>(rs.round_batch_lanes.data);
+                const auto* ctx_len_ptr =
+                    use_resolve_meta ? &rs.res_draft_meta->draft_ctx_len
+                                     : static_cast<const std::int32_t*>(rs.round_ctx_lens.data);
+
+                ops::inkling2_rmsnorm(h_t, &dl.input_norm, norm_t, kRmsNormEps, s);
+                ops::inkling2_bf16_linear(norm_t, dl.attn_conv_proj, cdyn_t, s);
+                ops::inkling2_dflash2_conv(norm_t, cdyn_t, dl.attn_conv_base, /*side=*/0, B, blk,
+                                           cin_t, s);
+                ops::inkling2_bf16_linear(cin_t, dl.q_proj, q_raw_t, s);
+                ops::inkling2_bf16_linear(cin_t, dl.kv_proj, kv_raw_t, s);
+                ops::inkling2_dflash_block_qkv_rope(q_raw_t, kv_raw_t, dl.q_norm, dl.k_norm,
+                                                    blk_pos_ptr, blk_T, df_num_q,
+                                                    rs.model->num_kv_heads, kDFlashRopeTheta,
+                                                    kRmsNormEps, q_t, kb_t, vb_t, s);
+                ops::inkling2_mtp_block_attention(
+                    q_t, kb_t, vb_t, make_dflash_kv_target(rs, li), batch_lane_ptr, ctx_len_ptr, B,
+                    blk, df_num_q, rs.model->num_kv_heads, kDFlashSwaWindow, aval_t, s,
+                    static_cast<float*>(rs.split_scratch.data), 16, rs.attn_split_done,
+                    /*per_query_swa=*/true);
+                ops::inkling2_bf16_linear(aval_t, dl.o_proj, attn_pair[r], s);
+            }
+            // Max bytes <= 64 * 2304 * 2 = 288 KiB <= 640 KiB -> zero-event TP2 packet AllReduce!
+            allreduce_bf16(attn_pair, ar_pair);
+
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                const auto& dl = rs.model->dflash.layers[static_cast<std::size_t>(li)];
+                cudaStream_t s = rs.dev->stream;
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+
+                Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor norm_t(rs.mtp_norm.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor cdyn_t(rs.dflash_conv_dyn.data, DType::BF16, {kDFlashConvProjRows, blk_T});
+                Tensor cin_t(rs.dflash_conv_in.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor gu_t(rs.dflash_gate_up.data, DType::BF16,
+                            {(2 * kDFlashInterSize) / tp_, blk_T});
+                Tensor act_t(rs.dflash_mlp_act.data, DType::BF16, {kDFlashInterSize / tp_, blk_T});
+
+                // Side-1 attention conv + residual add fused directly into h_t!
+                ops::inkling2_dflash2_conv(attn_pair[r], cdyn_t, dl.attn_conv_base, /*side=*/1, B,
+                                           blk, h_t, s, &h_t);
+                ops::inkling2_rmsnorm(h_t, &dl.post_attention_norm, norm_t, kRmsNormEps, s);
+                ops::inkling2_bf16_linear(norm_t, dl.mlp_conv_proj, cdyn_t, s);
+                ops::inkling2_dflash2_conv(norm_t, cdyn_t, dl.mlp_conv_base, /*side=*/0, B, blk,
+                                           cin_t, s);
+                ops::inkling2_bf16_linear(cin_t, dl.gate_up, gu_t, s);
+                ops::inkling2_silu_mul_packed(gu_t, act_t, s);
+                ops::inkling2_bf16_linear(act_t, dl.down_proj, mlp_pair[r], s);
+            }
+            allreduce_bf16(mlp_pair, ar_pair);
+
+            for (int r = 0; r < tp_; ++r) {
+                auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                const auto& dl = rs.model->dflash.layers[static_cast<std::size_t>(li)];
+                cudaStream_t s = rs.dev->stream;
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+                Tensor cdyn_t(rs.dflash_conv_dyn.data, DType::BF16, {kDFlashConvProjRows, blk_T});
+                // Side-1 MLP conv + residual add fused directly into h_t!
+                ops::inkling2_dflash2_conv(mlp_pair[r], cdyn_t, dl.mlp_conv_base, /*side=*/1, B,
+                                           blk, h_t, s, &h_t);
+            }
+        }
+
+        // 3. Final norm + extract slots 1..D + selector gate + raw unary logits + local Top-16
+        std::array<Tensor, 2> sel_gate_pair{}, topk_local{}, topk_global{};
+        std::array<const std::int32_t*, 2> anchor_ptrs{};
+        std::array<std::int32_t*, 2> draft_out_ptrs{};
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+
+            const std::int32_t topk_parts = (rs.model->valid_rows + 2047) / 2048;
+            Tensor h_t(rs.mtp_h.data, DType::BF16, {kHiddenSize, blk_T});
+            Tensor draft_h(rs.mtp_draft_h.data, DType::BF16, {kHiddenSize, drf_T});
+            Tensor unary_log(rs.mtp_base_logits.data, DType::BF16, {rs.model->vocab_rows, drf_T});
+            Tensor topk_part(rs.dflash_topk_partial.data, DType::I64,
+                             {kDFlashSelectorTopK, topk_parts, drf_T});
+            sel_gate_pair[r] =
+                Tensor(rs.dflash_sel_gate.data, DType::BF16, {kDFlashSelectorRank, drf_T});
+            topk_local[r] =
+                Tensor(rs.dflash_topk_local.data, DType::I64, {kDFlashSelectorTopK, drf_T});
+            topk_global[r] =
+                Tensor(rs.dflash_topk_global.data, DType::I64, {kDFlashSelectorTopK, drf_T});
+            anchor_ptrs[r] =
+                use_resolve_meta ? &rs.res_draft_meta->draft_anchor
+                                 : static_cast<const std::int32_t*>(rs.round_anchor_ids.data);
+            draft_out_ptrs[r] =
+                use_resolve_meta ? (rs.dec_meta->token_ids + 1)
+                                 : static_cast<std::int32_t*>(rs.round_draft_out.data);
+
+            ops::inkling2_dflash_final_norm_extract(h_t, rs.model->dflash.final_norm, kRmsNormEps,
+                                                    B, blk, draft_h, s);
+            ops::inkling2_bf16_linear(draft_h, rs.model->dflash.selector_hidden_proj,
+                                      sel_gate_pair[r], s);
+            // Raw UN-softcapped unary logits (softcap applied AFTER bilinear correction!)
+            const Tensor* oh_scales =
+                (rs.model->output_head_scales.data != nullptr) ? &rs.model->output_head_scales
+                                                               : nullptr;
+            ops::inkling2_bf16_linear(draft_h, rs.model->output_head, unary_log, s, nullptr, nullptr,
+                                      oh_scales);
+            ops::inkling2_dflash2_local_topk16(unary_log, rs.model->valid_rows, rs.model->vocab_off,
+                                               topk_part, topk_local[r], s);
+        }
+
+        // 4. Global Top-16 merge + greedy bilinear candidate selector walk
+        if (tp_ == 1) {
+            auto& rs       = ranks_[0];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            ops::inkling2_dflash2_selector_walk(
+                topk_local[0], sel_gate_pair[0], rs.model->dflash.selector_pred_codebook,
+                rs.model->dflash.selector_succ_codebook, anchor_ptrs[0], B, D,
+                kDFlashFinalLogitSoftcap, draft_out_ptrs[0], s);
+        } else if (can_packet_argmax_ &&
+                   static_cast<std::size_t>(drf_T) <= ops::kInkling2DFlashTopkPktMaxCols) {
+            for (int r = 0; r < 2; ++r) {
+                auto& rs       = ranks_[static_cast<std::size_t>(r)];
+                cudaStream_t s = rs.dev->stream;
+                CUDA_CHECK(cudaSetDevice(rs.dev->device));
+                ops::inkling2_tp2_packet_exchange_merge_topk16(
+                    topk_local[r], rs.dflash_topk_pkt.data,
+                    ranks_[static_cast<std::size_t>(1 - r)].dflash_topk_pkt.data, topk_global[r],
+                    s);
+                ops::inkling2_dflash2_selector_walk(
+                    topk_global[r], sel_gate_pair[r], rs.model->dflash.selector_pred_codebook,
+                    rs.model->dflash.selector_succ_codebook, anchor_ptrs[r], B, D,
+                    kDFlashFinalLogitSoftcap, draft_out_ptrs[r], s);
+            }
+        } else {
+            // Non-P2P TP2 fallback: gather [16, drf_T] I64 (as [32, drf_T] I32) to rank 0,
+            // merge + walk on rank 0, and broadcast to rank 1 when pipelined into dec_meta.
+            std::array<Tensor, 2> local_i32 = {
+                Tensor(topk_local[0].data, DType::I32, {2 * kDFlashSelectorTopK, drf_T}),
+                Tensor(topk_local[1].data, DType::I32, {2 * kDFlashSelectorTopK, drf_T}),
+            };
+            Tensor gather_i32(ranks_[0].dflash_topk_gather.data, DType::I32,
+                              {4 * kDFlashSelectorTopK, drf_T});
+            ops::gather_columns_rank0(gather_i32, std::span<const Tensor>(local_i32.data(), 2), ec_,
+                                      *peer_events_);
+
+            auto& rs0       = ranks_[0];
+            cudaStream_t s0 = rs0.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs0.dev->device));
+            Tensor gather_i64(rs0.dflash_topk_gather.data, DType::I64,
+                              {2 * kDFlashSelectorTopK, drf_T});
+            ops::inkling2_dflash2_merge_topk16_keys(gather_i64, topk_global[0], s0);
+            ops::inkling2_dflash2_selector_walk(
+                topk_global[0], sel_gate_pair[0], rs0.model->dflash.selector_pred_codebook,
+                rs0.model->dflash.selector_succ_codebook, anchor_ptrs[0], B, D,
+                kDFlashFinalLogitSoftcap, draft_out_ptrs[0], s0);
+            if (use_resolve_meta) {
+                Tensor src_d(draft_out_ptrs[0], DType::I32, {drf_T});
+                Tensor dst_d(draft_out_ptrs[1], DType::I32, {drf_T});
+                ops::broadcast_rank0(src_d, std::span<const Tensor>(&dst_d, 1), ec_, *peer_events_);
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(ec_.primary().device));
+    }
+
+    // ---- B == 1 lane-0 DFlash2 Context KV Update (4 kernels, Graph-capturable!) ----
+    void run_dflash_ctx_b1_body(int acc) {
         for (int r = 0; r < tp_; ++r) {
             auto& rs       = ranks_[static_cast<std::size_t>(r)];
             cudaStream_t s = rs.dev->stream;
             CUDA_CHECK(cudaSetDevice(rs.dev->device));
             auto* m = rs.res_draft_meta;
 
-            // 1. Commit SConv verify state for lane 0
-            ops::inkling2_sconv_commit_verify(
-                static_cast<float*>(rs.sconv_state.data),
-                static_cast<const float*>(rs.sconv_verify.data),
-                plan_.seq_regions.lane_sconv_floats, kMtpMaxBlockSize, &m->commit_lane,
-                &m->commit_acc, 1, s);
+            // For B==1 resolve, ctx_src_idx is contiguous [0..acc-1] from cap slot 0.
+            Tensor flat_caps(rs.mtp_target_caps.data, DType::BF16, {4 * kHiddenSize, acc});
+            Tensor ctx_h(rs.dflash_ctx_h.data, DType::BF16, {kHiddenSize, acc});
+            ops::inkling2_bf16_linear(flat_caps, rs.model->dflash.fc, ctx_h, s);
+            ops::inkling2_rmsnorm(ctx_h, &rs.model->dflash.hidden_norm, ctx_h, kRmsNormEps, s);
 
-            // 2. Append `acc` accepted target captures to MTP context KV cache + update mtp_f_rnn[0]
+            const std::int32_t kv2_dim    = 2 * rs.model->num_kv_heads * kDFlashHeadDim;
+            const std::size_t kv_ctx_bytes =
+                static_cast<std::size_t>(acc) * static_cast<std::size_t>(kv2_dim) * 2;
+            auto* kv_base = static_cast<std::byte*>(rs.dflash_kv_ctx.data);
+            std::array<Tensor, kDFlashNumLayers> kv_ctx{};
+            const Tensor* kv_ptrs[kDFlashNumLayers]{};
+            const Tensor* kn_ptrs[kDFlashNumLayers]{};
+            ops::Inkling2KvTarget kvt[kDFlashNumLayers]{};
+            for (int li = 0; li < kDFlashNumLayers; ++li) {
+                kv_ctx[static_cast<std::size_t>(li)] = Tensor(
+                    kv_base + static_cast<std::size_t>(li) * kv_ctx_bytes, DType::BF16,
+                    {kv2_dim, acc});
+                kv_ptrs[li] = &kv_ctx[static_cast<std::size_t>(li)];
+                kn_ptrs[li] = &rs.model->dflash.layers[static_cast<std::size_t>(li)].k_norm;
+                kvt[li]     = make_dflash_kv_target(rs, li);
+            }
+            const auto& dl = rs.model->dflash.layers;
+            ops::inkling2_bf16_linear_5way(
+                ctx_h, dl[0].kv_proj, kv_ctx[0], ctx_h, dl[1].kv_proj, kv_ctx[1], ctx_h,
+                dl[2].kv_proj, kv_ctx[2], ctx_h, dl[3].kv_proj, kv_ctx[3], ctx_h, dl[4].kv_proj,
+                kv_ctx[4], s);
+            ops::inkling2_dflash_ctx_kv_write_5(kv_ptrs, kn_ptrs, kvt, m->ctx_pos, m->ctx_tok_lanes,
+                                                acc, rs.model->num_kv_heads, kDFlashRopeTheta,
+                                                kRmsNormEps, s);
+        }
+    }
+
+    // ---- B == 1 lane-0 MTP/DFlash2 Context KV Update (Graph-capturable!) ----
+    void run_mtp_ctx_b1_body(int acc) {
+        if (dflash_enabled_) {
+            run_dflash_ctx_b1_body(acc);
+            return;
+        }
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            auto* m = rs.res_draft_meta;
+
             const std::size_t ctx_h_bytes = static_cast<std::size_t>(acc) * kHiddenSize * 2;
             const std::int32_t kv2_dim    = 2 * rs.model->num_kv_heads * kHeadDim;
             const std::size_t kv_ctx_bytes =
@@ -2784,13 +3987,47 @@ private:
                 m->ctx_pos, m->ctx_tok_lanes, acc, rs.model->num_kv_heads, kMtpRopeTheta,
                 kRmsNormEps, s);
         }
-        // 3. Draft next block directly inside the same captured split graph!
-        run_dspark_draft_body(1, /*use_resolve_meta=*/true);
     }
 
-    void run_dspark_draft_batch(std::span<const std::uint32_t> lanes) {
+    // ---- B == 1 lane-0 Resolve-Only Body (SConv commit + MTP KV update, skips DSpark drafter!) ----
+    void run_resolve_only_b1_body(int acc) {
+        for (int r = 0; r < tp_; ++r) {
+            auto& rs       = ranks_[static_cast<std::size_t>(r)];
+            cudaStream_t s = rs.dev->stream;
+            CUDA_CHECK(cudaSetDevice(rs.dev->device));
+            auto* m = rs.res_draft_meta;
+
+            ops::inkling2_sconv_commit_verify(
+                static_cast<float*>(rs.sconv_state.data),
+                static_cast<const float*>(rs.sconv_verify.data),
+                plan_.seq_regions.lane_sconv_floats, kMtpMaxBlockSize, &m->commit_lane,
+                &m->commit_acc, 1, s);
+        }
+        run_mtp_ctx_b1_body(acc);
+    }
+
+    // ---- Fused B == 1 lane-0 Resolve + Draft Body (Graph-captured per (D, acc)) ----
+    void run_resolve_and_draft_b1_body(int acc, int D) {
+        run_resolve_only_b1_body(acc);
+        if (dflash_enabled_) {
+            run_dflash2_draft_body(1, D, /*use_resolve_meta=*/true);
+        } else {
+            run_dspark_draft_body(1, D, /*use_resolve_meta=*/true);
+        }
+    }
+
+    // ---- Fused B == 1 lane-0 Normal Context KV Update + Periodic Probe Draft ----
+    void run_normal_probe_draft_b1_body(int D) {
+        run_mtp_ctx_b1_body(1);
+        if (dflash_enabled_) {
+            run_dflash2_draft_body(1, D, /*use_resolve_meta=*/true);
+        } else {
+            run_dspark_draft_body(1, D, /*use_resolve_meta=*/true);
+        }
+    }
+
+    void run_dspark_draft_batch(std::span<const std::uint32_t> lanes, int D) {
         const int B   = static_cast<int>(lanes.size());
-        const int D   = static_cast<int>(draft_tokens_);
         const int blk = D + 1;
 
         auto* h_anchors  = pinned_io_->draft_anchors;
@@ -2811,7 +4048,7 @@ private:
 
         const std::size_t b_bytes   = static_cast<std::size_t>(B) * sizeof(std::int32_t);
         const std::size_t blk_bytes = static_cast<std::size_t>(B * blk) * sizeof(std::int32_t);
-        // Stage inputs + compact f_rnn[b] -> cur[b] on every rank
+        // Stage inputs (+ compact f_rnn[b] -> cur[b] for DSpark) on every rank
         for (int r = 0; r < tp_; ++r) {
             auto& rs       = ranks_[static_cast<std::size_t>(r)];
             cudaStream_t s = rs.dev->stream;
@@ -2824,20 +4061,30 @@ private:
                                        cudaMemcpyHostToDevice, s));
             CUDA_CHECK(cudaMemcpyAsync(rs.round_positions.data, h_blk_pos, blk_bytes,
                                        cudaMemcpyHostToDevice, s));
-            for (int b = 0; b < B; ++b) {
-                const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
-                CUDA_CHECK(cudaMemcpyAsync(
-                    static_cast<std::byte*>(rs.cur.data) + static_cast<std::size_t>(b) * kHiddenSize * 2,
-                    static_cast<const std::byte*>(rs.mtp_f_rnn.data) +
-                        static_cast<std::size_t>(l) * kHiddenSize * 2,
-                    kHiddenSize * 2, cudaMemcpyDeviceToDevice, s));
+            if (dspark_enabled_) {
+                for (int b = 0; b < B; ++b) {
+                    const std::uint32_t l = lanes[static_cast<std::size_t>(b)];
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(rs.cur.data) +
+                            static_cast<std::size_t>(b) * kHiddenSize * 2,
+                        static_cast<const std::byte*>(rs.mtp_f_rnn.data) +
+                            static_cast<std::size_t>(l) * kHiddenSize * 2,
+                        kHiddenSize * 2, cudaMemcpyDeviceToDevice, s));
+                }
             }
         }
         CUDA_CHECK(cudaSetDevice(ec_.primary().device));
 
-        run_graph_or_eager(draft_graphs_[static_cast<std::size_t>(B - 1)],
-                           [&] { run_dspark_draft_body(B, /*use_resolve_meta=*/false); },
-                           /*allow_split=*/true);
+        run_graph_or_eager(
+            draft_graphs_[static_cast<std::size_t>(B - 1)][static_cast<std::size_t>(D - 1)],
+            [&] {
+                if (dflash_enabled_) {
+                    run_dflash2_draft_body(B, D, /*use_resolve_meta=*/false);
+                } else {
+                    run_dspark_draft_body(B, D, /*use_resolve_meta=*/false);
+                }
+            },
+            /*allow_split=*/true);
 
         // Copy D * B drafted token IDs back to pinned host buffer
         auto* h_drafts = pinned_io_->draft_out;
@@ -2850,7 +4097,9 @@ private:
         for (int b = 0; b < B; ++b) {
             auto& st = lanes_[lanes[static_cast<std::size_t>(b)]];
             for (int step = 0; step < D; ++step) {
-                st.draft_tokens[static_cast<std::size_t>(step)] = h_drafts[step * B + b];
+                // DFlash2 selector writes batch-major [D, B]; DSpark Markov loop writes step-major [B, D].
+                st.draft_tokens[static_cast<std::size_t>(step)] =
+                    dflash_enabled_ ? h_drafts[b * D + step] : h_drafts[step * B + b];
             }
         }
     }
@@ -2948,31 +4197,37 @@ private:
         slot.exec.launch(ranks_[0].dev->stream);
     }
 
-    void run_decode_greedy_maybe_graph(int B) {
+    void run_decode_greedy_maybe_graph(int B, int ctx_bucket) {
+        const bool prefer_qhead = (ctx_bucket == 0);
         run_graph_or_eager(
-            decode_graphs_[static_cast<std::size_t>(B - 1)],
+            decode_graphs_[static_cast<std::size_t>(ctx_bucket)][static_cast<std::size_t>(B - 1)],
             [&] {
-                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
+                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_, prefer_qhead);
                 run_unembed_greedy(B, 0);
             },
             /*allow_split=*/true);
     }
 
-    void run_decode_logits_maybe_graph(int B) {
+    void run_decode_logits_maybe_graph(int B, int ctx_bucket) {
+        const bool prefer_qhead = (ctx_bucket == 0);
         run_graph_or_eager(
-            decode_logits_graphs_[static_cast<std::size_t>(B - 1)],
+            decode_logits_graphs_[static_cast<std::size_t>(ctx_bucket)]
+                                 [static_cast<std::size_t>(B - 1)],
             [&] {
-                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_);
+                run_forward_body(ForwardMode::Decode, B, 1, 0, 0, mtp_enabled_, prefer_qhead);
                 run_unembed_bf16_gather(B, 0);
             },
             /*allow_split=*/false);
     }
 
-    void run_verify_step_maybe_graph(int B, int V) {
+    void run_verify_step_maybe_graph(int B, int D, int ctx_bucket) {
+        const int V             = D + 1;
+        const bool prefer_qhead = (ctx_bucket == 0);
         run_graph_or_eager(
-            verify_graphs_[static_cast<std::size_t>(B - 1)],
+            verify_graphs_[static_cast<std::size_t>(ctx_bucket)][static_cast<std::size_t>(B - 1)]
+                          [static_cast<std::size_t>(D - 1)],
             [&] {
-                run_forward_body(ForwardMode::Verify, B, V, 0, 0, true);
+                run_forward_body(ForwardMode::Verify, B, V, 0, 0, true, prefer_qhead);
                 run_unembed_greedy(B * V, 0);
             },
             /*allow_split=*/true);
@@ -3045,6 +4300,7 @@ private:
                 if (tp_ == 2) { ranks_[1].dev->synchronize(); }
                 st.last_token = tok_vec[0];
             }
+            if (mtp_enabled_) { st.ngram.push_token(st.last_token); }
             res.round.tokens = std::span<const TokenId>(&st.last_token, 1);
         } else {
             // Synchronize so the next chunk/decode sees finished state
@@ -3062,8 +4318,11 @@ private:
     std::uint32_t max_concurrency_ = 1;
     std::uint32_t max_context_    = 2048;
     std::uint32_t prefill_chunk_  = 1024;
-    bool mtp_enabled_                 = false;
-    std::uint32_t draft_tokens_       = 0;
+    SpecMode spec_mode_           = SpecMode::None;
+    bool mtp_enabled_             = false;
+    bool dspark_enabled_          = false;
+    bool dflash_enabled_          = false;
+    std::uint32_t draft_tokens_   = 0;
     bool use_cuda_graph_              = true;
     struct PinnedRoundIO {
         static constexpr int kMaxB = static_cast<int>(kMaximumConcurrency);
@@ -3106,17 +4365,31 @@ private:
     std::array<RankState, 2> ranks_{};
     std::array<LaneState, kMaximumConcurrency> lanes_{};
 
-    std::array<GraphSlot, kMaximumConcurrency> decode_graphs_{};
-    std::array<GraphSlot, kMaximumConcurrency> decode_logits_graphs_{};
-    std::array<GraphSlot, kMaximumConcurrency> verify_graphs_{};
-    std::array<GraphSlot, kMaximumConcurrency> draft_graphs_{};
-    std::array<GraphSlot, kMtpMaxBlockSize> resolve_draft_graphs_{};
+    static constexpr std::size_t kMaxDraftSlots          = AdaptiveDraftController::kMaxDrafts;
+    static constexpr std::uint32_t kLongAttnCtxThreshold = 1536;
+    static constexpr std::size_t kAttnCtxBuckets         = 2;
+
+    std::array<std::array<GraphSlot, kMaximumConcurrency>, kAttnCtxBuckets> decode_graphs_{};
+    std::array<std::array<GraphSlot, kMaximumConcurrency>, kAttnCtxBuckets> decode_logits_graphs_{};
+    std::array<std::array<std::array<GraphSlot, kMaxDraftSlots>, kMaximumConcurrency>,
+               kAttnCtxBuckets>
+        verify_graphs_{};
+    std::array<std::array<GraphSlot, kMaxDraftSlots>, kMaximumConcurrency> draft_graphs_{};
+    std::array<GraphSlot, kMtpMaxBlockSize> resolve_only_graphs_{};
+    std::array<std::array<GraphSlot, kMtpMaxBlockSize>, kMaxDraftSlots> resolve_draft_graphs_{};
+    GraphSlot mtp_ctx_normal_b1_graph_{};
+    std::array<GraphSlot, kMaxDraftSlots> normal_probe_draft_graphs_{};
     std::size_t last_graph_nodes_ = 0;
 
     std::vector<std::uint32_t> pending_lanes_;
     std::vector<TokenId> pending_tokens_;
     std::vector<std::int32_t> pending_emitted_counts_;
-    bool pending_was_spec_ = false;
+    std::vector<int> pending_acc_drafts_;
+    bool pending_was_spec_    = false;
+    int pending_spec_d_       = 0;
+    float pending_decode_ms_  = 0.0f;
+    bool pending_decode_cold_ = false;
+    AdaptiveDraftController::BatchCoordState batch_spec_coord_{};
 
     bool logits_capture_enabled_ = false;
     std::vector<std::uint16_t> captured_logits_bf16_;
@@ -3254,16 +4527,19 @@ std::uint64_t Program::peer_egress_check_mismatches() const noexcept {
     return impl_->peer_egress_check_mismatches();
 }
 
-SequencePlanner make_sequence_planner(DeviceContext& /*device*/, const EngineOptions& options) {
+SequencePlanner make_sequence_planner(DeviceContext& /*device*/, const EngineOptions& options,
+                                      SpecMode spec_mode) {
     if (options.max_context > static_cast<std::uint32_t>(kMaxContextNative)) {
         throw std::invalid_argument("inkling2-mini max_context exceeds 262144");
     }
-    const bool mtp = (options.speculative.backend != SpeculativeBackend::None);
+    const bool mtp = (spec_mode != SpecMode::None);
     SequenceLayoutSpec spec;
     spec.tp              = options.tp;
     spec.max_context     = options.max_context;
     spec.max_concurrency = options.max_concurrency;
     spec.prefill_chunk   = options.prefill_chunk;
+    spec.kv_cache        = options.kv_cache;
+    spec.spec_mode       = spec_mode;
     spec.mtp_enabled     = mtp;
     spec.draft_tokens    = mtp ? options.speculative.draft_tokens : 0;
     spec.use_cuda_graph  = options.use_cuda_graph;
@@ -3287,13 +4563,23 @@ SequencePlanner make_sequence_planner(DeviceContext& /*device*/, const EngineOpt
     auto impl       = std::make_unique<detail::SequencePlannerImpl>();
     impl->base_spec = spec;
     impl->curve     = runtime::SequenceCapacityCurve{
-        .main_page_tokens                   = static_cast<std::uint32_t>(kPagedKVPageSize),
-        .minimum_main_page_groups           = min_pages,
-        .maximum_main_page_groups           = max_pages,
-        .minimum_device_reservation_bytes   = min_res,
+        .main_page_tokens                     = static_cast<std::uint32_t>(kPagedKVPageSize),
+        .minimum_main_page_groups             = min_pages,
+        .maximum_main_page_groups             = max_pages,
+        .minimum_device_reservation_bytes     = min_res,
         .bytes_per_additional_main_page_group = stride,
     };
     return SequencePlanner(std::move(impl));
+}
+
+SequencePlanner make_sequence_planner(DeviceContext& device, const EngineOptions& options) {
+    SpecMode mode = SpecMode::None;
+    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        mode = SpecMode::DSpark;
+    } else if (options.speculative.backend == SpeculativeBackend::DFlash) {
+        mode = SpecMode::DFlash2;
+    }
+    return make_sequence_planner(device, options, mode);
 }
 
 std::unique_ptr<Program> create_program(const detail::LoadedModelData& model, SequencePlan&& plan,

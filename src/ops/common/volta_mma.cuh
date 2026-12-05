@@ -140,6 +140,27 @@ __device__ __forceinline__ void volta_mma_pv(half2 (&pv)[4], const half2 (&p)[4]
                  : "r"(Pxi[2]), "r"(Pxi[3]), "r"(Vxi[2]), "r"(Vxi[3]));
 }
 
+// PV with FP32 accumulator: D[32x8 float, I_MAJOR] += P[32x8 half, as A] @ V[8x8 half, as B].
+// Uses identical A/B layouts to volta_mma_pv and identical D layout (volta_d_get_i/j) to volta_mma_qk.
+__device__ __forceinline__ void volta_mma_pv_f32(float (&d)[8], const half2 (&p)[4],
+                                                 const half2 (&v)[4]) {
+    const int* Pxi = reinterpret_cast<const int*>(p);
+    const int* Vxi = reinterpret_cast<const int*>(v);
+    int* Dxi       = reinterpret_cast<int*>(d);
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                 : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3]), "+r"(Dxi[4]),
+                   "+r"(Dxi[5]), "+r"(Dxi[6]), "+r"(Dxi[7])
+                 : "r"(Pxi[0]), "r"(Pxi[1]), "r"(Vxi[0]), "r"(Vxi[1]));
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                 "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                 : "+r"(Dxi[0]), "+r"(Dxi[1]), "+r"(Dxi[2]), "+r"(Dxi[3]), "+r"(Dxi[4]),
+                   "+r"(Dxi[5]), "+r"(Dxi[6]), "+r"(Dxi[7])
+                 : "r"(Pxi[2]), "r"(Pxi[3]), "r"(Vxi[2]), "r"(Vxi[3]));
+}
+
 // Convert the QK^T float D-tile (post-softmax, i.e. P) directly into the half2 layout the PV
 // mma's "A" operand needs -- register-only, one warp shuffle, no shared memory (Volta-
 // specific; Turing+ needs an actual transpose here, Volta doesn't -- see the V100 performance summary).

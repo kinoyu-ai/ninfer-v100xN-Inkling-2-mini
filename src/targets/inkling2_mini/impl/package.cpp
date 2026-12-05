@@ -81,8 +81,9 @@ std::unique_ptr<Package::LoadedModel>
 Package::construct_loaded_model(LoadPlan&& plan, artifact::MaterializedArtifact&& materialized) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("inkling2 load plan is empty"); }
     auto data = detail::materialize_model(plan.impl_->plan.bindings, std::move(materialized),
-                                          plan.impl_->plan.tp, plan.impl_->plan.mtp_enabled,
-                                          plan.impl_->plan.draft_tokens);
+                                          plan.impl_->plan.tp, plan.impl_->plan.spec_mode,
+                                          plan.impl_->plan.draft_tokens,
+                                          plan.impl_->plan.output_head);
     plan.impl_.reset();
     return std::unique_ptr<LoadedModel>(new LoadedModel(std::make_unique<LoadedModel::Impl>(std::move(data))));
 }
@@ -96,6 +97,14 @@ Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
                                                         const EngineOptions& options,
                                                         WeightsProfile /*weights_profile*/) {
     return inkling2_mini::make_sequence_planner(device, options);
+}
+
+Package::SequencePlanner Package::make_sequence_planner(DeviceContext& device,
+                                                        const EngineOptions& options,
+                                                        WeightsProfile /*weights_profile*/,
+                                                        const LoadPlan& load_plan) {
+    if (load_plan.impl_ == nullptr) { throw std::invalid_argument("inkling2 load plan is empty"); }
+    return inkling2_mini::make_sequence_planner(device, options, load_plan.impl_->plan.spec_mode);
 }
 
 std::unique_ptr<Package::Program>

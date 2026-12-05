@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Convert thinkingmachines/Inkling-2-Mini (HF safetensors + optional mtp.safetensors)
-into a native lossless NInfer v2 `.ninfer` artifact (`inkling2-mini/nvfp4-mxfp8`).
+"""Convert thinkingmachines/Inkling-2-Mini (HF safetensors + optional mtp.safetensors
+and/or incoai/Inkling-2-Mini-DFlash2) into a native lossless NInfer v2 `.ninfer` artifact
+(`inkling2-mini/nvfp4-mxfp8`).
 
 All NVFP4 codes/scales/amax/denominators (layers 0..19), MXFP8 codes/UE8M0 scales
-(layers 20..23), and BF16/FP32 tensors are bit-preserved with zero requantization.
+(layers 20..23), and BF16/FP32 tensors (including optional DSpark MTP and DFlash2 drafter
+weights) are bit-preserved with zero requantization.
 Expert banks are organized into two contiguous TP2 intermediate halves `[2, 128, ...]`
 so both TP1 (whole tensor) and TP2 (single contiguous axis-0 slice per GPU) load via
 direct I/O with minimal H2D copy overhead.
@@ -95,7 +97,55 @@ def _validate_config(model_dir: Path) -> None:
         raise ValueError(f"Unexpected loop_config: {loop}")
 
 
-def build_inventory(model_dir: Path, include_mtp: bool) -> list[TensorSpec | ResourceSpec]:
+def _validate_dflash2_config(dflash2_dir: Path) -> None:
+    cfg = json.loads((dflash2_dir / "config.json").read_text(encoding="utf-8"))
+    if cfg.get("architectures") != ["DFlash2DraftModel"]:
+        raise ValueError(f"Unexpected DFlash2 architectures: {cfg.get('architectures')}")
+    checks = {
+        "hidden_size": 2304,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 6912,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "sliding_window": 2048,
+        "vocab_size": 201024,
+        "num_target_layers": 48,
+    }
+    for key, expected in checks.items():
+        if cfg.get(key) != expected:
+            raise ValueError(f"DFlash2 config.json {key}: expected {expected}, got {cfg.get(key)}")
+    rope_theta = cfg.get("rope_theta")
+    if rope_theta is None and isinstance(cfg.get("rope_parameters"), dict):
+        rope_theta = cfg["rope_parameters"].get("rope_theta")
+    if rope_theta != 10000.0:
+        raise ValueError(f"DFlash2 config.json rope_theta: expected 10000.0, got {rope_theta}")
+    if cfg.get("layer_types") != ["sliding_attention"] * 5:
+        raise ValueError(f"Unexpected DFlash2 layer_types: {cfg.get('layer_types')}")
+    dc = cfg.get("dflash_config", {})
+    dc_checks = {
+        "block_size": 8,
+        "target_layer_ids": [5, 23, 41, 48],
+        "mask_token_id": 200056,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "selector_top_k": 16,
+        "selector_rank": 256,
+        "final_logit_softcapping": 30.0,
+        "selector_softcap_mode": "after_correction",
+    }
+    for key, expected in dc_checks.items():
+        if dc.get(key) != expected:
+            raise ValueError(f"DFlash2 dflash_config.{key}: expected {expected}, got {dc.get(key)}")
+
+
+def build_inventory(
+    model_dir: Path,
+    include_mtp: bool,
+    include_dflash2: bool = False,
+) -> list[TensorSpec | ResourceSpec]:
     specs: list[TensorSpec | ResourceSpec] = []
 
     # Frontend resources
@@ -220,22 +270,72 @@ def build_inventory(model_dir: Path, include_mtp: bool) -> list[TensorSpec | Res
             ]
         )
 
+    if include_dflash2:
+        specs.extend(
+            [
+                TensorSpec("dflash/fc", (2304, 9216), "BF16", LAYOUT),
+                TensorSpec("dflash/hidden_norm", (2304,), "BF16", LAYOUT),
+                TensorSpec("dflash/norm", (2304,), "BF16", LAYOUT),
+            ]
+        )
+        for li in range(5):
+            dp = f"dflash/layers/{li}/"
+            specs.extend(
+                [
+                    TensorSpec(dp + "input_norm", (2304,), "BF16", LAYOUT),
+                    TensorSpec(dp + "post_attention_norm", (2304,), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention/q", (4096, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention/kv", (2048, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention/q_norm", (128,), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention/k_norm", (128,), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention/o", (2304, 4096), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention_conv/base_kernel", (2, 2, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "attention_conv/kernel_proj", (576, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "mlp/gate_up", (13824, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "mlp/down", (2304, 6912), "BF16", LAYOUT),
+                    TensorSpec(dp + "mlp_conv/base_kernel", (2, 2, 2304), "BF16", LAYOUT),
+                    TensorSpec(dp + "mlp_conv/kernel_proj", (576, 2304), "BF16", LAYOUT),
+                ]
+            )
+        specs.extend(
+            [
+                TensorSpec("dflash/selector/hidden_proj", (256, 2304), "BF16", LAYOUT),
+                TensorSpec("dflash/selector/predecessor_codebook", (201024, 256), "BF16", LAYOUT),
+                TensorSpec("dflash/selector/successor_codebook", (201024, 256), "BF16", LAYOUT),
+            ]
+        )
+
     return specs
 
 
-def convert(model_dir: Path, output_path: Path, include_mtp: bool) -> None:
+def convert(
+    model_dir: Path,
+    output_path: Path,
+    include_mtp: bool,
+    dflash2_dir: Path | None = None,
+) -> None:
     t0 = time.time()
     _validate_config(model_dir)
     mtp_path = model_dir / "mtp.safetensors"
     if include_mtp and not mtp_path.is_file():
         raise FileNotFoundError(f"MTP requested but missing: {mtp_path}")
 
-    specs = build_inventory(model_dir, include_mtp)
+    include_dflash2 = dflash2_dir is not None
+    dflash2_weights_path: Path | None = None
+    if include_dflash2:
+        assert dflash2_dir is not None
+        _validate_dflash2_config(dflash2_dir)
+        dflash2_weights_path = dflash2_dir / "model.safetensors"
+        if not dflash2_weights_path.is_file():
+            raise FileNotFoundError(f"DFlash2 weights missing: {dflash2_weights_path}")
+
+    specs = build_inventory(model_dir, include_mtp, include_dflash2)
     identity = ArtifactIdentity(model_id="inkling2-mini", weights_id="nvfp4-mxfp8")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     main_sf = safe_open(str(model_dir / "model-00001-of-00001.safetensors"), framework="pt", device="cpu")
     mtp_sf = safe_open(str(mtp_path), framework="pt", device="cpu") if include_mtp else None
+    dflash2_sf = safe_open(str(dflash2_weights_path), framework="pt", device="cpu") if include_dflash2 else None
 
     with ArtifactWriter(output_path, identity, specs) as writer:
         # 1. Frontend resources
@@ -401,6 +501,48 @@ def convert(model_dir: Path, output_path: Path, include_mtp: bool) -> None:
             writer.write("mtp/markov/hidden_out_bias", _tensor_bytes(_require_tensor(mtp_sf, "markov_head.hidden_out.bias", torch.bfloat16, (2304,))))
             print(f"  converted DSpark MTP package ({time.time() - t0:.1f}s)", flush=True)
 
+        # 5. Optional Inkling-2-Mini-DFlash2 package (81 BF16 tensors -> 71 objects)
+        if include_dflash2 and dflash2_sf is not None:
+            consumed_dflash2: set[str] = set()
+
+            def _take_df(name: str, expected_shape: tuple[int, ...]) -> torch.Tensor:
+                consumed_dflash2.add(name)
+                return _require_tensor(dflash2_sf, name, torch.bfloat16, expected_shape)
+
+            writer.write("dflash/fc", _tensor_bytes(_take_df("fc.weight", (2304, 9216))))
+            writer.write("dflash/hidden_norm", _tensor_bytes(_take_df("hidden_norm.weight", (2304,))))
+            writer.write("dflash/norm", _tensor_bytes(_take_df("norm.weight", (2304,))))
+            for li in range(5):
+                dp = f"dflash/layers/{li}/"
+                sp = f"layers.{li}."
+                writer.write(dp + "input_norm", _tensor_bytes(_take_df(sp + "input_layernorm.weight", (2304,))))
+                writer.write(dp + "post_attention_norm", _tensor_bytes(_take_df(sp + "post_attention_layernorm.weight", (2304,))))
+                writer.write(dp + "attention/q", _tensor_bytes(_take_df(sp + "self_attn.q_proj.weight", (4096, 2304))))
+                k = _take_df(sp + "self_attn.k_proj.weight", (1024, 2304))
+                v = _take_df(sp + "self_attn.v_proj.weight", (1024, 2304))
+                writer.write(dp + "attention/kv", _tensor_bytes(torch.cat([k, v], dim=0)))
+                writer.write(dp + "attention/q_norm", _tensor_bytes(_take_df(sp + "self_attn.q_norm.weight", (128,))))
+                writer.write(dp + "attention/k_norm", _tensor_bytes(_take_df(sp + "self_attn.k_norm.weight", (128,))))
+                writer.write(dp + "attention/o", _tensor_bytes(_take_df(sp + "self_attn.o_proj.weight", (2304, 4096))))
+                writer.write(dp + "attention_conv/base_kernel", _tensor_bytes(_take_df(sp + "attention_conv.base_kernel", (2, 2, 2304))))
+                writer.write(dp + "attention_conv/kernel_proj", _tensor_bytes(_take_df(sp + "attention_conv.kernel_projection.weight", (576, 2304))))
+
+                gp = _take_df(sp + "mlp.gate_proj.weight", (6912, 2304))
+                up = _take_df(sp + "mlp.up_proj.weight", (6912, 2304))
+                writer.write(dp + "mlp/gate_up", _tensor_bytes(torch.cat([gp, up], dim=0)))
+                writer.write(dp + "mlp/down", _tensor_bytes(_take_df(sp + "mlp.down_proj.weight", (2304, 6912))))
+                writer.write(dp + "mlp_conv/base_kernel", _tensor_bytes(_take_df(sp + "mlp_conv.base_kernel", (2, 2, 2304))))
+                writer.write(dp + "mlp_conv/kernel_proj", _tensor_bytes(_take_df(sp + "mlp_conv.kernel_projection.weight", (576, 2304))))
+
+            writer.write("dflash/selector/hidden_proj", _tensor_bytes(_take_df("candidate_selector.hidden_projection.weight", (256, 2304))))
+            writer.write("dflash/selector/predecessor_codebook", _tensor_bytes(_take_df("candidate_selector.predecessor_codebook", (201024, 256))))
+            writer.write("dflash/selector/successor_codebook", _tensor_bytes(_take_df("candidate_selector.successor_codebook", (201024, 256))))
+
+            extra = set(dflash2_sf.keys()) - consumed_dflash2
+            if extra:
+                raise ValueError(f"Unconsumed DFlash2 checkpoint tensors: {sorted(extra)}")
+            print(f"  converted Inkling-2-Mini-DFlash2 package ({len(consumed_dflash2)} tensors, {time.time() - t0:.1f}s)", flush=True)
+
     size_gb = output_path.stat().st_size / (1024**3)
     print(f"Wrote {output_path} ({size_gb:.3f} GiB, {len(specs)} objects) in {time.time() - t0:.1f}s")
 
@@ -409,9 +551,15 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--no-mtp", action="store_true")
+    ap.add_argument("--no-mtp", action="store_true", help="Omit DSpark mtp.safetensors weights")
+    ap.add_argument(
+        "--dflash2-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing incoai/Inkling-2-Mini-DFlash2 (config.json + model.safetensors)",
+    )
     args = ap.parse_args()
-    convert(args.model_dir, args.output, include_mtp=not args.no_mtp)
+    convert(args.model_dir, args.output, include_mtp=not args.no_mtp, dflash2_dir=args.dflash2_dir)
 
 
 if __name__ == "__main__":

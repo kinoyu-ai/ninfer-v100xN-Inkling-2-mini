@@ -8,31 +8,36 @@ This fork of [`tuxKOH/ninfer-v100xN`](https://github.com/tuxKOH/ninfer-v100xN) w
 optimized using **Codex** and **Antigravity (Agy)**. It adds native, lossless support and Volta
 `sm_70` optimizations for
 [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-(48 logical looped layers, NVFP4 layers 0–19 + MXFP8 layers 20–23 + BF16 dense/KV + BF16 DSpark
-speculative drafter, zero requantization).
+(48 logical looped layers, NVFP4 layers 0–19 + MXFP8 layers 20–23 + BF16 dense/KV, zero
+requantization), including both its **DSpark** (`mtp.safetensors`) and
+[`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+**DFlash2** (`dflash/*`) speculative drafters, plus opt-in Global INT8-G64 KV (`--kv-dtype int8`)
+and per-row INT8/FP8 LM Head (`--lm-head-dtype int8|fp8`).
 
 Measured on **2 × Tesla V100-SXM2 16 GB** (PCIe P2P, **150 W** power cap, CUDA 12.8, CUDA Graphs):
 
 | Workload / Mode | NInfer (lossless NVFP4+MXFP8) | `llama.cpp` `UD-Q4_K_XL` | `llama.cpp` `UD-Q8_K_XL` |
 |---|---:|---:|---:|
-| Essay 256 tok, C=1 Normal / DSpark-2 / DSpark-3 (e2e) | **142.8** / **129.0** / **129.0 tok/s** | 30.7 tok/s | 29.3 tok/s |
-| Essay 256 tok, C=1 / C=4 `temp=0.7, top_p=0.95` (CUDA Graph) | **139.5** / **270.6 tok/s** | — | — |
-| Essay 256 tok, C=4 Normal / DSpark-2 (agg) | **271.9** / **209.6 tok/s** | 78.3 tok/s | 55.9 tok/s |
-| Essay 256 tok, C=8 Normal / DSpark-2 (agg) | **358.4** / **238.3 tok/s** | — | — |
-| Code refactor 256 tok, C=1 Normal / DSpark-2 / DSpark-3 (engine, 3-rep mean / peak) | **159.0** / **195.3** (peak **201.5**) / **188.6** (peak **198.8**) **tok/s** | — | — |
-| ~2.6K-tok prompt decode, C=1 Normal / DSpark-3 (`in=2,648`, `gen=128`) | **145.1** / **172.7 tok/s** | — | — |
-| ~4.2K-tok needle, C=1 Normal / DSpark-3 | **130.7** / **152.6 tok/s** | — | — |
-| ~15.4K–16.3K-tok long-context decode, C=1 Normal / DSpark-3 | **114.8** / **110.7 tok/s** | — | — |
-| Cold prefill (512 / 4K / 16K / 64K tok), Normal (`chunk=1024`, `2048` at ≥16K) | **1,033.7** / **882.8** / **709.1** / **417.8 tok/s** | — | — |
-| Cold prefill (512 / 4K / 16K / 64K tok), DSpark-3 (`chunk=1024`) | 1,001.5 / 851.0 / 684.2 / 401.2 tok/s | — | — |
+| Essay 256 tok, C=1 Normal / DSpark-2 / DSpark-3 / DFlash2-7 (e2e) | **155.3** (`161.1` INT8 LM) / **150.7** / **152.3** / **153.4 tok/s** | 30.7 tok/s | 29.3 tok/s |
+| Essay 256 tok, C=4 Normal / DSpark-2 / DSpark-3 / DFlash2-7 (agg) | **313.5** (`316.7` INT8 LM) / **294.7** / **281.6** / **264.3 tok/s** | 78.3 tok/s | 55.9 tok/s |
+| Essay 256 tok, C=8 Normal / DSpark-2 / DSpark-3 / DFlash2-7 (agg) | **391.8** / **357.8** (peak **362.6**) / **350.2** / **327.9 tok/s** | — | — |
+| Code refactor 256 tok, C=1 Normal / INT8 LM / DSpark-2 / DFlash2-7 | **159.8** / **165.9** / **176.0** / **189.7** (peak **198.4**; **192.2** INT8 LM) **tok/s** | — | — |
+| Code edit (`in=712→256`), C=1 Normal / INT8 LM / DSpark-3 / DFlash2-7 | **154.0** / **159.4** / **184.3** / **185.7** (peak **191.3** INT8 LM) **tok/s** | — | — |
+| ~4.9K-tok decode (`in=4,935`), C=1 Normal / DSpark-3 / DFlash2-7 (BF16 / INT8 KV) | **144.2** (`144.7`) / **250.4** (`243.3`) / **227.7** (`223.2`) **tok/s** (pf **3,785 / 3,789**) | — | — |
+| ~19.4K-tok decode (`in=19,392`), C=1 Normal / DSpark-3 / DFlash2-7 (BF16 / INT8 KV) | **134.7** (`135.7`) / **220.7** (**230.9**) / **209.2** (**215.3**) **tok/s** (pf **3,697 / 3,718**) | — | — |
+| Cold prefill sweep (512 / 4K / 16K / 64K tok, *Wave 8 server*), Normal (`chunk=2048` ≥2K) | **2,862.1** / **3,665.4** / **3,437.5** / **2,849.8 tok/s** (peak **3,719.1** @ 2K; 2.8×–6.8×) | — | — |
 
-Verified with **503/503** FP64/TP2/CUDA-Graph operator unit tests (0 B stack/spills on all modified hot kernels),
-**32/32** exact token parity against the PyTorch reference across Normal (Graph/Eager),
-DSpark-2/3/5/7, and Graph-captured Direct-BF16 sampling (`--temperature 0.01`), HF `AutoTokenizer` parity, 2.6K/4K/16K
-SWA-1024/Paged-KV long-context decode, full native 262K max-context planning, and `C=1..8`
-concurrent serving. Multi-token passes accumulate grouped MoE output with `atomicAdd`, so long
-generations are not bit-reproducible run to run (and single-run DSpark `tok/s` varies with draft acceptance).
-**V100-32GB×2 compatibility**: memory planning and P2P/NVLink/UVA-fallback transport are
+Verified with `ninfer_inkling2_ops_test` (**100% PASS** against FP64 oracles, including Hybrid QHead vs
+GQA-3/Volta-TC, Global INT8-G64 KV, per-row INT8/FP8 LM Head, `test_dflash2_ops`, Volta TC Prefill,
+and batch `AdaptiveDraftController`, with 0 B stack/spills on hot kernels), **11/11 modes 32/32**
+exact greedy token parity against the PyTorch reference (`Normal` Graph/Eager, `DSpark-2/3`,
+`DFlash2-7` Graph/Eager, `INT8 KV`, `INT8/FP8 LM Head`), `reference.py --test-dflash2` PASS
+(`6.00/7` mean accepted), **4/4** exact needle retrieval at 4.9K and 19.4K tokens (BF16 & INT8 KV),
+HF `AutoTokenizer` parity, full native 262K max-context planning, and `C=1..8` concurrent serving.
+Multi-token passes accumulate grouped MoE output with `atomicAdd`, so long generations are not
+bit-reproducible run to run (and single-run speculative `tok/s` varies with draft acceptance).
+Opt-in `--kv-dtype int8` and `--lm-head-dtype int8|fp8` are default-off; no separate GPQA/MMLU evaluation
+was run. **V100-32GB×2 compatibility**: memory planning and P2P/NVLink/UVA-fallback transport are
 hardware-agnostic (no 16 GB VRAM or PCIe-only assumptions), so 2× V100-32GB (NVLink, PCIe P2P, or
 non-P2P) and single-card V100-32GB (`--tp 1`) are supported by the same `sm_70` build (hardware
 qualification on a physical 32 GB V100 host has not yet been recorded separately).

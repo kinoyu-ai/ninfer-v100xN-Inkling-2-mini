@@ -146,6 +146,16 @@ public:
     std::unique_ptr<detail::ProgramImpl> impl_;
 };
 
+enum class SpecMode : std::uint8_t {
+    None    = 0,
+    DSpark  = 1,
+    DFlash2 = 2,
+};
+
+[[nodiscard]] SequencePlanner make_sequence_planner(DeviceContext& device,
+                                                    const EngineOptions& options,
+                                                    SpecMode spec_mode);
+
 [[nodiscard]] SequencePlanner make_sequence_planner(DeviceContext& device,
                                                     const EngineOptions& options);
 

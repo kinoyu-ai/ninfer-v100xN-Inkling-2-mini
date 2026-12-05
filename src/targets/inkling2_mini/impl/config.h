@@ -51,6 +51,25 @@ inline constexpr std::int32_t kMtpMaxBlockSize  = 8; // 1 anchor + up to 7 draft
 inline constexpr float kMtpRopeTheta            = 1000000.0f;
 inline constexpr std::array<std::int32_t, 4> kMtpTargetLayerIds = {5, 23, 41, 48};
 
+// Inkling-2-Mini-DFlash2 Drafter constants (incoai/Inkling-2-Mini-DFlash2)
+inline constexpr std::int32_t kDFlashNumLayers      = 5;
+inline constexpr std::int32_t kDFlashNumQHeads      = 32;
+inline constexpr std::int32_t kDFlashNumKVHeads     = 8;
+inline constexpr std::int32_t kDFlashHeadDim        = 128;
+inline constexpr std::int32_t kDFlashInterSize      = 6912;
+inline constexpr std::int32_t kDFlashSwaWindow      = 2048;
+inline constexpr std::int32_t kDFlashSwaRingCap     = 2064; // 2048 + 16 headroom for verify block
+inline constexpr std::int32_t kDFlashConvGroupSize  = 16;
+inline constexpr std::int32_t kDFlashConvKernelSize = 2;
+inline constexpr std::int32_t kDFlashConvNumGroups  = kHiddenSize / kDFlashConvGroupSize; // 144
+inline constexpr std::int32_t kDFlashConvProjRows =
+    2 * kDFlashConvKernelSize * kDFlashConvNumGroups; // 576
+inline constexpr std::int32_t kDFlashMaskTokenId    = 200056;
+inline constexpr std::int32_t kDFlashSelectorTopK   = 16;
+inline constexpr std::int32_t kDFlashSelectorRank   = 256;
+inline constexpr float kDFlashRopeTheta             = 10000.0f;
+inline constexpr float kDFlashFinalLogitSoftcap     = 30.0f;
+
 inline constexpr bool is_full_phys_layer(std::int32_t ip) noexcept {
     return ip == 5 || ip == 11 || ip == 17 || ip == 23;
 }

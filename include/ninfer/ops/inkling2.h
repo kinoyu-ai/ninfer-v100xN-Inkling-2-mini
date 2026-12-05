@@ -15,10 +15,29 @@ struct Inkling2AttnFusedPrologueArgs;
 // 1. Generalized Volta BF16 Linear & Output Head
 // ---------------------------------------------------------------------------
 
+// Eagerly touch all Inkling-2-Mini CUDA op translation units on `device` during engine startup
+// so CUDA 12 lazy module loading never stalls the first prefill or decode step.
+void inkling2_warmup_modules(int device);
+
+// Load-time in-place per-row scaled quantization of a 2D weight matrix [K, N] (BF16) to
+// DType::I8 or DType::FP8_E4M3FN with zero extra resident VRAM! Packs codes [K, N] in the first
+// half of w.data, stores FP32 row scales [N] at the 256-byte-aligned offset immediately after the
+// codes inside the same allocation, updates w.dtype, and populates scales_out.
+void inkling2_quantize_rowwise_inplace(Tensor& w, Tensor& scales_out, DType target_dtype,
+                                       cudaStream_t stream);
+
+// Startup helper for quantized LM head + DSpark fold_w:
+// out_bf16[N_b, N_w] = dequant(w_q[K, N_w], w_scales[N_w]) @ b_bf16[K, N_b]^T.
+void inkling2_quant8_dequant_matmul_bf16(const Tensor& w_q, const Tensor& w_scales,
+                                         const Tensor& b_bf16, Tensor& out_bf16,
+                                         cudaStream_t stream);
+
 // y[T, N] = x[T, K] @ w[N, K]^T (optional bias[N], optional residual add: y = x@w^T + residual).
-// x: BF16 [K, T] (NInfer row-major: ne[0]=K, ne[1]=T), w: BF16 [K, N], out: BF16 or FP32 [N, T].
+// x: BF16 (or FP16 for large-T GEMM) [K, T], w: BF16, FP16, or row-scaled I8/FP8_E4M3FN [K, N]
+// (with w_row_scales FP32 [N]), out: BF16 or FP32 [N, T].
 void inkling2_bf16_linear(const Tensor& x, const Tensor& w, Tensor& out, cudaStream_t stream,
-                          const Tensor* bias = nullptr, const Tensor* residual = nullptr);
+                          const Tensor* bias = nullptr, const Tensor* residual = nullptr,
+                          const Tensor* w_row_scales = nullptr);
 
 // Paired projection: runs (x0 @ w0^T -> out0) and (x1 @ w1^T -> out1) with shared launch when small.
 void inkling2_bf16_linear_pair(const Tensor& x0, const Tensor& w0, Tensor& out0,
@@ -53,7 +72,8 @@ void inkling2_bf16_linear_5way(const Tensor& x0, const Tensor& w0, Tensor& out0,
 // If max_vals != nullptr && max_ids != nullptr: writes per-row local argmax over valid_shard_cols.
 void inkling2_unembed_project(const Tensor& x, const Tensor& w, float softcap,
                               std::int32_t valid_shard_cols, Tensor* logits_out,
-                              Tensor* max_vals, Tensor* max_ids, cudaStream_t stream);
+                              Tensor* max_vals, Tensor* max_ids, cudaStream_t stream,
+                              const Tensor* w_row_scales = nullptr);
 
 // Pre-warm per-device internal argmax reduction scratch before CUDA Graph capture.
 void inkling2_ensure_argmax_scratch(int device, std::size_t min_blocks = 32768);
@@ -353,13 +373,17 @@ void inkling2_bf16_linear_tp2_ar_residual_small_t(const Tensor& x, const Tensor&
 
 struct Inkling2KvTarget {
     bool is_local = true;
+    bool is_int8  = false; // Optional symmetric group-64 INT8 for global paged KV layers
     // For local (cyclic ring): k_buf/v_buf are BF16 [head_dim, num_kv_heads, ring_cap, max_lanes]
     void* ring_k = nullptr;
     void* ring_v = nullptr;
     std::int32_t ring_cap = 0;
-    // For global (paged BF16): k_pages/v_pages are [head_dim, page_size(64), num_kv_heads, num_pages]
+    // For global (paged BF16 or I8): k_pages/v_pages are [head_dim, page_size(64), num_kv_heads, num_pages]
     void* paged_k = nullptr;
     void* paged_v = nullptr;
+    // For global INT8 group-64 (is_int8 == true): FP16 [2, page_size(64), num_kv_heads, num_pages]
+    void* paged_k_scales = nullptr;
+    void* paged_v_scales = nullptr;
     const std::int32_t* block_tables = nullptr; // [max_logical_pages, max_lanes]
     std::int32_t max_logical_pages = 0;
 };
@@ -437,7 +461,8 @@ void inkling2_attn_decode_verify(const Tensor& q, const Tensor& q_gate_r_sink,
                                  std::int32_t swa_window, float* split_scratch,
                                  std::int32_t max_splits, Tensor& out, cudaStream_t stream,
                                  std::int32_t* split_done                       = nullptr,
-                                 const Inkling2AttnFusedPrologueArgs* fused_pro = nullptr);
+                                 const Inkling2AttnFusedPrologueArgs* fused_pro = nullptr,
+                                 bool prefer_qhead                              = false);
 
 // Prefill attention (single lane, `tokens` contiguous queries starting at `start_pos`).
 // Same exact relative-bias, sink absorption, SWA-1024 / global causal semantics + sigmoid(gate).
@@ -584,7 +609,8 @@ void inkling2_mtp_block_attention(const Tensor& q, const Tensor& k_block, const 
                                   std::int32_t num_kv_heads, std::int32_t swa_window,
                                   Tensor& out, cudaStream_t stream,
                                   float* split_scratch = nullptr, std::int32_t max_splits = 1,
-                                  std::int32_t* split_done = nullptr);
+                                  std::int32_t* split_done = nullptr,
+                                  bool per_query_swa       = false);
 
 // Standard SiLU(gate) * up on packed gate_up [2*inter, T] (split halves: gate = [0..inter), up = [inter..2*inter)).
 void inkling2_silu_mul_packed(const Tensor& gate_up, Tensor& out, cudaStream_t stream);
@@ -629,5 +655,77 @@ void inkling2_mtp_final_norm_extract_zero(Tensor& hidden_block, const Tensor& fi
                                           float eps, std::int32_t batch_size,
                                           std::int32_t block_size, Tensor& draft_out,
                                           Tensor& rnn_state_to_zero, cudaStream_t stream);
+
+// ---------------------------------------------------------------------------
+// 7. Inkling-2-Mini-DFlash2 Drafter Ops
+// ---------------------------------------------------------------------------
+
+constexpr std::size_t kInkling2DFlashTopkPktMaxCols = 64ULL;
+constexpr std::size_t kInkling2DFlashTopkPktPayloadBytes =
+    2ULL * kInkling2DFlashTopkPktMaxCols * 16ULL * sizeof(std::uint64_t); // 16,384 B
+constexpr std::size_t kInkling2DFlashTopkPktEpochBytes =
+    kInkling2DFlashTopkPktMaxCols * sizeof(std::uint32_t); // 256 B
+constexpr std::size_t kInkling2DFlashTopkPktTotalBytes =
+    kInkling2DFlashTopkPktPayloadBytes + kInkling2DFlashTopkPktEpochBytes; // 16,640 B
+
+// Gather `count` rows of [4 * H] BF16 from target_caps [H, 4, max_T] at `src_indices[0..count-1]`
+// into contiguous flat_out [4 * H, count].
+void inkling2_dflash_gather_caps(const Tensor& target_caps, const std::int32_t* src_indices,
+                                 std::int32_t count, Tensor& flat_out, cudaStream_t stream);
+
+// Batched 5-layer DFlash2 context KV write: K-RMSNorm + NeoX RoPE (theta=10000) + cyclic SWA-2048 write.
+void inkling2_dflash_ctx_kv_write_5(const Tensor* const kv_ctx[5], const Tensor* const k_norm[5],
+                                    const Inkling2KvTarget kv[5], const std::int32_t* positions,
+                                    const std::int32_t* lane_ids, std::int32_t tokens,
+                                    std::int32_t num_kv_heads, float rope_theta, float eps,
+                                    cudaStream_t stream);
+
+// 2-tap dynamic grouped convolution for DFlash2 (group_size=16, kernel_size=2, side in {0, 1}).
+// x: BF16 [H, batch_size * block_size], dyn: BF16 [4*(H/16), batch_size * block_size],
+// base_kernel: BF16 [H, 2, 2], out: BF16 [H, batch_size * block_size] (must not alias x).
+// Optional residual_add (may alias out): computes out = bf16(float(bf16(conv)) + float(residual_add)).
+void inkling2_dflash2_conv(const Tensor& x, const Tensor& dyn, const Tensor& base_kernel,
+                           std::int32_t side, std::int32_t batch_size, std::int32_t block_size,
+                           Tensor& out, cudaStream_t stream, const Tensor* residual_add = nullptr);
+
+// Split-source block Q/K RMSNorm + NeoX RoPE + V copy for DFlash2 (q_raw [q_dim, T], kv_raw [2*kv_dim, T]).
+void inkling2_dflash_block_qkv_rope(const Tensor& q_raw, const Tensor& kv_raw,
+                                    const Tensor& q_norm_w, const Tensor& k_norm_w,
+                                    const std::int32_t* positions, std::int32_t tokens,
+                                    std::int32_t num_q_heads, std::int32_t num_kv_heads,
+                                    float rope_theta, float eps, Tensor& q_out, Tensor& k_out,
+                                    Tensor& v_out, cudaStream_t stream);
+
+// Fused DFlash2 final RMSNorm on block slots 1..block_size-1 directly into draft_out [H, B*(block_size-1)].
+void inkling2_dflash_final_norm_extract(const Tensor& hidden_block, const Tensor& final_norm_w,
+                                        float eps, std::int32_t batch_size,
+                                        std::int32_t block_size, Tensor& draft_out,
+                                        cudaStream_t stream);
+
+// Local Top-16 (unary_val, ~global_id) U64 key extraction over [0, valid_rows) of each column of
+// unary_logits BF16 [row_stride, cols]. partial_keys: U64 [16, ceil(valid_rows/2048), cols],
+// local_keys: U64 [16, cols] sorted descending.
+void inkling2_dflash2_local_topk16(const Tensor& unary_logits, std::int32_t valid_rows,
+                                   std::int32_t global_id_offset, Tensor& partial_keys,
+                                   Tensor& local_keys, cudaStream_t stream);
+
+// Zero-event two-epoch direct-P2P TP2 exchange + 16+16 -> 16 descending merge (Split-Graph safe!).
+void inkling2_tp2_packet_exchange_merge_topk16(const Tensor& local_keys, void* pkt_local,
+                                               void* pkt_peer, Tensor& global_keys,
+                                               cudaStream_t stream);
+
+// Non-P2P TP2 fallback: merges gathered U64 [32, cols] (two sorted 16-key halves) -> U64 [16, cols].
+void inkling2_dflash2_merge_topk16_keys(const Tensor& gathered_keys_32, Tensor& global_keys_16,
+                                        cudaStream_t stream);
+
+// Greedy bilinear candidate selector walk with post-correction softcap (`selector_softcap_mode="after_correction"`).
+// global_keys: U64 [16, batch_size * draft_tokens], gate: BF16 [rank, batch_size * draft_tokens],
+// pred_codebook / succ_codebook: BF16 [rank, vocab], anchors: I32 [batch_size],
+// out_ids: I32 [batch_size * draft_tokens].
+void inkling2_dflash2_selector_walk(const Tensor& global_keys, const Tensor& gate,
+                                    const Tensor& pred_codebook, const Tensor& succ_codebook,
+                                    const std::int32_t* anchors, std::int32_t batch_size,
+                                    std::int32_t draft_tokens, float softcap,
+                                    std::int32_t* out_ids, cudaStream_t stream);
 
 } // namespace ninfer::ops
