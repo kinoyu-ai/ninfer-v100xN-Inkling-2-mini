@@ -90,4 +90,41 @@ void argmax_top2(const Tensor& logits, Tensor& first, Tensor& second,
     detail::argmax_second_launch(logits, first, second, valid_rows, stream);
 }
 
+std::size_t argmax_tp2_packet_bytes() { return detail::argmax_tp2_packet_bytes_impl(); }
+
+void argmax_tp2_packet_init(void* channel, cudaStream_t stream) {
+    if (channel == nullptr || reinterpret_cast<std::uintptr_t>(channel) % 16 != 0) {
+        throw std::invalid_argument("argmax_tp2_packet_init: channel must be 16-byte aligned");
+    }
+    detail::argmax_tp2_packet_init_launch(channel, stream);
+}
+
+void argmax_tp2_packet(const Tensor& local_logits, Tensor& local_ids_scratch, Tensor& global_out,
+                       std::int32_t valid_local_rows, std::int32_t row_offset, int rank,
+                       const Tp2ArgmaxChannel& channel, cudaStream_t stream,
+                       bool flag_non_finite) {
+    if (local_logits.dtype != DType::BF16 && local_logits.dtype != DType::FP32) {
+        throw std::invalid_argument("argmax_tp2_packet: local_logits must be BF16 or FP32");
+    }
+    if (local_ids_scratch.dtype != DType::I32 || global_out.dtype != DType::I32) {
+        throw std::invalid_argument("argmax_tp2_packet: scratch and output must be I32");
+    }
+    if (local_logits.ne[1] <= 0 || local_logits.ne[1] > 16 || local_logits.ne[2] != 1 ||
+        local_logits.ne[3] != 1) {
+        throw std::invalid_argument("argmax_tp2_packet: local_logits must be [rows, 1..16]");
+    }
+    if (valid_local_rows < 0 || valid_local_rows > local_logits.ne[0]) {
+        throw std::invalid_argument("argmax_tp2_packet: valid_local_rows out of range");
+    }
+    if (local_ids_scratch.ne[0] < local_logits.ne[1] || global_out.ne[0] < local_logits.ne[1]) {
+        throw std::invalid_argument("argmax_tp2_packet: output tensors too small");
+    }
+    if (channel.pkt_local == nullptr || channel.pkt_peer == nullptr || (rank != 0 && rank != 1)) {
+        throw std::invalid_argument("argmax_tp2_packet: invalid rank or channel");
+    }
+    detail::argmax_tp2_packet_launch(local_logits, local_ids_scratch, global_out, valid_local_rows,
+                                     row_offset, rank, channel.pkt_local, channel.pkt_peer, stream,
+                                     flag_non_finite);
+}
+
 } // namespace ninfer::ops

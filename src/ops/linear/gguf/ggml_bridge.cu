@@ -341,9 +341,11 @@ VectorLaunch vector_launch(GgmlType type) {
 }
 
 VecArgs vector_args(const void* weight, std::int64_t row_bytes, int rows, int k,
-                    const void* activation, int columns, const VecStore& out) {
+                    const void* activation, int columns, const VecStore& out,
+                    const void* up_weight = nullptr) {
     const auto* base = static_cast<const std::uint8_t*>(activation);
     return VecArgs{static_cast<const std::uint8_t*>(weight),
+                   static_cast<const std::uint8_t*>(up_weight),
                    row_bytes,
                    rows,
                    k,
@@ -767,7 +769,7 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
 void vector_products(GgmlType type, std::int64_t row_bytes, int k,
                      std::span<const VectorJob> products, int columns, cudaStream_t stream) {
     if (products.empty() || products.size() > std::size_t(kMaxVectorJobs)) {
-        throw std::invalid_argument("gguf vector products: 1..4 products");
+        throw std::invalid_argument("gguf vector products: 1..5 products");
     }
     detail::VecJobs jobs{};
     for (const VectorJob& p : products) {
@@ -780,13 +782,14 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
 void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                    const void* activation, int columns, __nv_bfloat16* out,
                    std::int64_t out_column_stride, cudaStream_t stream,
-                   GateActivation gate_activation) {
+                   GateActivation gate_activation, const void* up_weight) {
     const detail::VecStore store{out,     nullptr, out_column_stride,
                                  Epilogue::Store, nullptr, 0,
                                  static_cast<int>(gate_activation)};
     detail::VecJobs jobs{};
-    jobs.job[0] = detail::vector_args(weight, row_bytes, rows, k, activation, columns, store);
-    jobs.count  = 1;
+    jobs.job[0] =
+        detail::vector_args(weight, row_bytes, rows, k, activation, columns, store, up_weight);
+    jobs.count = 1;
     detail::vector_launch(type)(jobs, columns, true, stream);
 }
 
@@ -1039,8 +1042,10 @@ void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaSt
 }
 
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream) {
+    const bool row_major = args.records != nullptr && args.products == nullptr;
     if (args.table_a == nullptr || args.middle == nullptr || args.weights == nullptr ||
-        args.fixed == nullptr || (args.y != nullptr && args.counter == nullptr) ||
+        args.fixed == nullptr ||
+        (args.y != nullptr && args.counter == nullptr && !row_major) ||
         (args.ids_b != nullptr && args.table_b == nullptr)) {
         throw std::invalid_argument("gguf moe decode: invalid down arguments");
     }

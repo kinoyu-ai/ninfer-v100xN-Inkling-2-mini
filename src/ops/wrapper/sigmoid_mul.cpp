@@ -49,4 +49,30 @@ void sigmoid_mul(const Tensor& gate, Tensor& x, cudaStream_t stream) {
     detail::sigmoid_gate_mul_launch(gate, x, stream); // single variant -> direct dispatch
 }
 
+void sigmoid_mul_quantize(const Tensor& gate, Tensor& x, void* vector_input, std::int32_t k,
+                          cudaStream_t stream, bool transposed) {
+    if (gate.dtype != DType::BF16 || x.dtype != DType::BF16) {
+        throw std::invalid_argument("sigmoid_mul_quantize: gate/x must be BF16");
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (gate.ne[d] != x.ne[d]) {
+            throw std::invalid_argument("sigmoid_mul_quantize: gate/x shapes must match");
+        }
+    }
+    const std::int64_t n = numel_allow_zero(x);
+    if (n == 0) { return; }
+    if (!gate.is_contiguous() || !x.is_contiguous() || gate.data == nullptr || x.data == nullptr ||
+        vector_input == nullptr) {
+        throw std::invalid_argument("sigmoid_mul_quantize: contiguous non-null gate/x/vector_input required");
+    }
+    if (k <= 0 || k % (transposed ? 128 : 64) != 0 || n % k != 0 ||
+        n > std::numeric_limits<std::int32_t>::max() ||
+        (reinterpret_cast<std::uintptr_t>(vector_input) & 15) != 0 ||
+        ((reinterpret_cast<std::uintptr_t>(gate.data) | reinterpret_cast<std::uintptr_t>(x.data)) &
+         3) != 0) {
+        throw std::invalid_argument("sigmoid_mul_quantize: unsupported geometry or alignment");
+    }
+    detail::sigmoid_gate_mul_quantize_launch(gate, x, vector_input, k, transposed, stream);
+}
+
 } // namespace ninfer::ops

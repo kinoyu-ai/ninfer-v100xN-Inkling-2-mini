@@ -238,8 +238,16 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 }
 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const void* vector_input) {
     std::vector<detail::Bf16VectorProduct> vector;
+    struct GgufGroup {
+        const std::int32_t* input_columns = nullptr;
+        bool transposed                   = false;
+        std::vector<detail::GgufProduct> products;
+    };
+    std::vector<GgufGroup> gguf_groups;
+    const std::int32_t tokens = x.ne[1];
+    const bool sm70_wide      = detail::sm70::takes(tokens);
     for (const LinearInto& into : list) {
         validate_linear_semantics(x, *into.weight, *into.out, into.policy);
         if (into.weight->qtype == QType::BF16 &&
@@ -248,7 +256,34 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             vector.push_back({.weight = into.weight, .out = into.out});
             continue;
         }
-        dispatch_linear(x, *into.weight, *into.out, into.policy, &workspace, stream);
+        if (is_gguf(into.weight->qtype) &&
+            !sm70_route(x, *into.weight, into.policy, &workspace) && !sm70_wide &&
+            tokens <= gguf::vector_columns(detail::gguf_type(into.weight->qtype))) {
+            const bool trans =
+                gguf::vector_activation_transposed(detail::gguf_type(into.weight->qtype), tokens);
+            auto found = std::find_if(gguf_groups.begin(), gguf_groups.end(), [&](const GgufGroup& g) {
+                return g.input_columns == into.weight->input_columns && g.transposed == trans;
+            });
+            if (found == gguf_groups.end()) {
+                gguf_groups.push_back({into.weight->input_columns, trans, {}});
+                found = gguf_groups.end() - 1;
+            }
+            detail::GgufProduct prod{into.weight, into.out, 0, detail::GgufEpilogue::Store};
+            if (into.out->dtype == DType::FP32) {
+                prod.f32      = static_cast<float*>(into.out->data);
+                prod.f32_rows = into.out->ne[0];
+            }
+            found->products.push_back(prod);
+            continue;
+        }
+        dispatch_linear(x, *into.weight, *into.out, into.policy, &workspace, stream, vector_input);
+    }
+    for (const GgufGroup& g : gguf_groups) {
+        const void* vec = (vector_input != nullptr && g.input_columns == nullptr &&
+                           g.transposed == gguf_groups.front().transposed)
+                              ? vector_input
+                              : nullptr;
+        detail::gguf_project(x, g.products, workspace, stream, vec);
     }
     if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
 }

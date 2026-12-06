@@ -8,17 +8,21 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/prepare_masked_block.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/sliding_window_attention.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::qwen4_exp {
 namespace {
@@ -33,8 +37,8 @@ std::size_t plane(std::uint64_t rows, std::uint64_t columns, std::size_t element
 }
 
 void project(const ops::SingleProjectionWeight& w, const Tensor& x, Tensor& out,
-             WorkspaceArena& work, cudaStream_t stream) {
-    ops::linear(x, w.weight, out, w.policy, work, stream);
+             WorkspaceArena& work, cudaStream_t stream, const void* vector_input = nullptr) {
+    ops::linear(x, w.weight, out, w.policy, work, stream, vector_input);
 }
 
 std::size_t linear_bytes(const ops::SingleProjectionWeight& w, std::int32_t columns) {
@@ -56,9 +60,10 @@ Tensor codebook_rows(const Weight& codebook) {
 DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& config,
                                std::uint32_t hidden, std::uint32_t vocab, std::int32_t domain,
                                std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
-                               DFlash2Head head)
+                               DFlash2Head head, DFlash2HeadTopk head_topk)
     : p_(std::move(operands)), config_(config), hidden_(dim(hidden)), vocab_(dim(vocab)),
-      domain_(domain), ring_(std::move(ring)), max_context_(max_context), head_(std::move(head)) {
+      domain_(domain), ring_(std::move(ring)), max_context_(max_context), head_(std::move(head)),
+      head_topk_(std::move(head_topk)) {
     require(ring_.size() == config_.num_hidden_layers && p_.layers.size() == ring_.size(),
             "one context ring layer per drafter layer");
     require(config_.dflash2.has_value() && config_.sliding_window.has_value(),
@@ -74,7 +79,7 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
                     "BF16 codebooks are contiguous [vocab rows of rank]");
         }
     }
-    require(domain_ >= kCandidates && domain_ <= vocab_ && head_ != nullptr,
+    require(domain_ >= kCandidates && domain_ <= vocab_ && (head_ != nullptr || head_topk_ != nullptr),
             "the head and its vocabulary");
 }
 
@@ -95,24 +100,89 @@ void DFlash2Drafter::materialize(const DFlash2ContextCall& call, WorkspaceArena&
     project(p_.feature_projection, call.features.view({call.features.ne[0], columns}), projected,
             work, stream);
     Tensor context = work.alloc(DType::BF16, {h, columns});
-    ops::rmsnorm(projected, p_.context_norm, config_.rms_norm_eps, false, context, stream);
+    const void* context_q_ptr = nullptr;
+    Tensor context_q;
+    if (!p_.layers.empty() && columns <= 8 &&
+        ops::rmsnorm_quantize_supported(p_.context_norm, false, false)) {
+        const auto vec_form = ops::gguf_vector_input(p_.layers[0].context_key.weight, columns);
+        if (vec_form != ops::GgufVectorInput::None) {
+            bool uniform = true;
+            for (const auto& layer : p_.layers) {
+                if (ops::gguf_vector_input(layer.context_key.weight, columns) != vec_form ||
+                    ops::gguf_vector_input(layer.context_value.weight, columns) != vec_form) {
+                    uniform = false;
+                    break;
+                }
+            }
+            if (uniform) {
+                context_q = work.alloc(
+                    DType::I8,
+                    {static_cast<std::int32_t>(ops::gguf::vector_activation_bytes(h, columns))});
+                ops::rmsnorm_quantize(projected, p_.context_norm, config_.rms_norm_eps, false,
+                                      nullptr, context, context_q.data, h, stream,
+                                      vec_form == ops::GgufVectorInput::Transposed);
+                context_q_ptr = context_q.data;
+            }
+        }
+    }
+    if (context_q_ptr == nullptr) {
+        ops::rmsnorm(projected, p_.context_norm, config_.rms_norm_eps, false, context, stream);
+    }
     const Tensor flat_positions = call.positions.view({columns});
-    for (std::size_t l = 0; l < p_.layers.size(); ++l) {
-        auto layer_scope    = work.scope();
-        const auto& layer   = p_.layers[l];
-        Tensor key_raw      = work.alloc(DType::BF16, {d * kv, columns});
-        Tensor value        = work.alloc(DType::BF16, {d, kv, w, b});
-        Tensor value_flat   = value.view({d * kv, columns});
-        Tensor key          = work.alloc(DType::BF16, {d, kv, w, b});
-        project(layer.context_key, context, key_raw, work, stream);
-        project(layer.context_value, context, value_flat, work, stream);
-        Tensor key_rows = key.view({d, kv * columns});
-        ops::rmsnorm(key_raw.view({d, kv * columns}), layer.key_norm, config_.rms_norm_eps, false,
-                     key_rows, stream);
-        Tensor rotated = key.view({d, kv, columns});
-        ops::rope(flat_positions, d, config_.rope_theta, rotated, stream);
-        ops::kv_cache_append_prefix(key, value, call.positions, call.counts, call.lanes,
-                                    {call.min_count, call.max_count}, ring_[l], stream);
+    if (columns <= 8 && !p_.layers.empty()) {
+        auto batch_scope = work.scope();
+        const std::size_t n_layers = p_.layers.size();
+        std::vector<Tensor> key_raws;
+        std::vector<Tensor> values;
+        std::vector<Tensor> value_flats;
+        key_raws.reserve(n_layers);
+        values.reserve(n_layers);
+        value_flats.reserve(n_layers);
+        std::vector<ops::LinearInto> projs;
+        projs.reserve(2 * n_layers);
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            key_raws.push_back(work.alloc(DType::BF16, {d * kv, columns}));
+            values.push_back(work.alloc(DType::BF16, {d, kv, w, b}));
+            value_flats.push_back(values.back().view({d * kv, columns}));
+        }
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            projs.push_back({&p_.layers[l].context_key.weight, &key_raws[l],
+                             p_.layers[l].context_key.policy});
+            projs.push_back({&p_.layers[l].context_value.weight, &value_flats[l],
+                             p_.layers[l].context_value.policy});
+        }
+        ops::linear_together(context, projs, work, stream, context_q_ptr);
+        Tensor key = work.alloc(DType::BF16, {d, kv, w, b});
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            Tensor key_rows = key.view({d, kv * columns});
+            ops::rmsnorm(key_raws[l].view({d, kv * columns}), p_.layers[l].key_norm,
+                         config_.rms_norm_eps, false, key_rows, stream);
+            Tensor rotated = key.view({d, kv, columns});
+            ops::rope(flat_positions, d, config_.rope_theta, rotated, stream);
+            ops::kv_cache_append_prefix(key, values[l], call.positions, call.counts, call.lanes,
+                                        {call.min_count, call.max_count}, ring_[l], stream);
+        }
+    } else {
+        for (std::size_t l = 0; l < p_.layers.size(); ++l) {
+            auto layer_scope    = work.scope();
+            const auto& layer   = p_.layers[l];
+            Tensor key_raw      = work.alloc(DType::BF16, {d * kv, columns});
+            Tensor value        = work.alloc(DType::BF16, {d, kv, w, b});
+            Tensor value_flat   = value.view({d * kv, columns});
+            Tensor key          = work.alloc(DType::BF16, {d, kv, w, b});
+            const ops::LinearInto kv_projs[] = {
+                {&layer.context_key.weight, &key_raw, layer.context_key.policy},
+                {&layer.context_value.weight, &value_flat, layer.context_value.policy},
+            };
+            ops::linear_together(context, kv_projs, work, stream, context_q_ptr);
+            Tensor key_rows = key.view({d, kv * columns});
+            ops::rmsnorm(key_raw.view({d, kv * columns}), layer.key_norm, config_.rms_norm_eps,
+                         false, key_rows, stream);
+            Tensor rotated = key.view({d, kv, columns});
+            ops::rope(flat_positions, d, config_.rope_theta, rotated, stream);
+            ops::kv_cache_append_prefix(key, value, call.positions, call.counts, call.lanes,
+                                        {call.min_count, call.max_count}, ring_[l], stream);
+        }
     }
 }
 
@@ -151,9 +221,22 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
         auto inner_scope   = work.scope();
         Tensor normed      = work.alloc(DType::BF16, {h, w, b});
         Tensor normed_flat = normed.view({h, columns});
-        ops::rmsnorm(residual.view({h, columns}), norm, eps, false, normed_flat, stream);
-        Tensor flat = coefficients.view({4 * groups, columns});
-        project(projection, normed_flat, flat, work, stream);
+        Tensor flat        = coefficients.view({4 * groups, columns});
+        const auto vec_form = ops::rmsnorm_quantize_supported(norm, false, false)
+                                  ? ops::gguf_vector_input(projection.weight, columns)
+                                  : ops::GgufVectorInput::None;
+        if (vec_form != ops::GgufVectorInput::None) {
+            Tensor vec_in = work.alloc(
+                DType::I8,
+                {static_cast<std::int32_t>(ops::gguf::vector_activation_bytes(h, columns))});
+            ops::rmsnorm_quantize(residual.view({h, columns}), norm, eps, false, nullptr,
+                                  normed_flat, vec_in.data, h, stream,
+                                  vec_form == ops::GgufVectorInput::Transposed);
+            project(projection, normed_flat, flat, work, stream, vec_in.data);
+        } else {
+            ops::rmsnorm(residual.view({h, columns}), norm, eps, false, normed_flat, stream);
+            project(projection, normed_flat, flat, work, stream);
+        }
         ops::dynamic_grouped_conv(normed, coefficients, base, 0, prepared, stream);
     };
     for (std::size_t l = 0; l < p_.layers.size(); ++l) {
@@ -170,9 +253,12 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
             Tensor k_raw   = work.alloc(DType::BF16, {d * kv, columns});
             Tensor v       = work.alloc(DType::BF16, {d, kv, w, b});
             Tensor v_flat  = v.view({d * kv, columns});
-            project(layer.query, x, q_raw, work, stream);
-            project(layer.key, x, k_raw, work, stream);
-            project(layer.value, x, v_flat, work, stream);
+            const ops::LinearInto qkv[] = {
+                {&layer.query.weight, &q_raw, layer.query.policy},
+                {&layer.key.weight, &k_raw, layer.key.policy},
+                {&layer.value.weight, &v_flat, layer.value.policy},
+            };
+            ops::linear_together(x, qkv, work, stream);
             Tensor q      = work.alloc(DType::BF16, {d, hq, w, b});
             Tensor k      = work.alloc(DType::BF16, {d, kv, w, b});
             Tensor q_rows = q.view({d, hq * columns});
@@ -204,12 +290,18 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
             prepare(layer.post_attention_norm, layer.mlp_projection, layer.mlp_base, coefficients,
                     prepared);
             const Tensor x = prepared.view({h, columns});
-            Tensor gate    = work.alloc(DType::FP32, {inner, columns});
-            Tensor up      = work.alloc(DType::FP32, {inner, columns});
-            project(layer.gate, x, gate, work, stream);
-            project(layer.up, x, up, work, stream);
             Tensor product = work.alloc(DType::BF16, {inner, columns});
-            ops::silu_mul(gate, up, product, stream);
+            if (layer.gate.policy == layer.up.policy) {
+                ops::linear_swiglu(x, layer.gate.weight, layer.up.weight, product,
+                                   layer.gate.policy, work, stream);
+            } else {
+                auto mlp_scope = work.scope();
+                Tensor gate    = work.alloc(DType::FP32, {inner, columns});
+                Tensor up      = work.alloc(DType::FP32, {inner, columns});
+                project(layer.gate, x, gate, work, stream);
+                project(layer.up, x, up, work, stream);
+                ops::silu_mul(gate, up, product, stream);
+            }
             Tensor down     = work.alloc(DType::BF16, {h, w, b});
             Tensor down_flat = down.view({h, columns});
             project(layer.down, product, down_flat, work, stream);
@@ -218,28 +310,52 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
     }
     // The mask columns' final hidden, packed row after row: their head candidates and the
     // selector's conditional path.
-    Tensor normed = work.alloc(DType::BF16, {h, w, b});
-    {
-        Tensor flat = normed.view({h, columns});
-        ops::rmsnorm(residual.view({h, columns}), p_.final_norm, eps, false, flat, stream);
-    }
     Tensor hidden = work.alloc(DType::BF16, {h, masks});
-    CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, std::size_t(k) * h * 2,
-                                 static_cast<const std::byte*>(normed.data) + std::size_t(h) * 2,
-                                 std::size_t(w) * h * 2, std::size_t(k) * h * 2, std::size_t(b),
-                                 cudaMemcpyDeviceToDevice, stream));
+    const void* hidden_q_ptr = nullptr;
+    Tensor hidden_q;
+    if (b == 1 && (h % 8) == 0) {
+        const Tensor tail(static_cast<std::byte*>(residual.data) + std::size_t(h) * 2, DType::BF16,
+                          {h, masks});
+        const auto sel_vec = ops::rmsnorm_quantize_supported(p_.final_norm, false, false)
+                                 ? ops::gguf_vector_input(p_.selector_projection.weight, masks)
+                                 : ops::GgufVectorInput::None;
+        if (sel_vec != ops::GgufVectorInput::None) {
+            hidden_q = work.alloc(
+                DType::I8,
+                {static_cast<std::int32_t>(ops::gguf::vector_activation_bytes(h, masks))});
+            ops::rmsnorm_quantize(tail, p_.final_norm, eps, false, nullptr, hidden, hidden_q.data,
+                                  h, stream, sel_vec == ops::GgufVectorInput::Transposed);
+            hidden_q_ptr = hidden_q.data;
+        } else {
+            ops::rmsnorm(tail, p_.final_norm, eps, false, hidden, stream);
+        }
+    } else {
+        auto norm_scope = work.scope();
+        Tensor normed   = work.alloc(DType::BF16, {h, w, b});
+        Tensor flat     = normed.view({h, columns});
+        ops::rmsnorm(residual.view({h, columns}), p_.final_norm, eps, false, flat, stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, std::size_t(k) * h * 2,
+                                     static_cast<const std::byte*>(normed.data) +
+                                         std::size_t(h) * 2,
+                                     std::size_t(w) * h * 2, std::size_t(k) * h * 2,
+                                     std::size_t(b), cudaMemcpyDeviceToDevice, stream));
+    }
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
     {
-        auto head_scope = work.scope();
-        Tensor logits   = work.alloc(DType::BF16, {vocab_, masks});
-        head_(hidden, logits, work, stream);
+        auto head_scope   = work.scope();
         Tensor candidates = call.candidates;
-        ops::candidate_topk(logits, domain_, candidates, scores, work, stream);
+        if (head_topk_) {
+            head_topk_(hidden, candidates, scores, work, stream);
+        } else {
+            Tensor logits = work.alloc(DType::BF16, {vocab_, masks});
+            head_(hidden, logits, work, stream);
+            ops::candidate_topk(logits, domain_, candidates, scores, work, stream);
+        }
     }
     Tensor projected = work.alloc(DType::BF16, {rank, k, b});
     {
         Tensor flat = projected.view({rank, masks});
-        project(p_.selector_projection, hidden, flat, work, stream);
+        project(p_.selector_projection, hidden, flat, work, stream, hidden_q_ptr);
     }
     Tensor drafts     = call.drafts;
     Tensor proposal_q = call.proposal_q;
@@ -273,18 +389,32 @@ std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFla
         linear = std::max({linear, linear_bytes(layer.context_key, dim(c)),
                            linear_bytes(layer.context_value, dim(c))});
     }
-    const std::size_t context = 2 * plane(h, c, 2) + 3 * plane(kv, c, 2) + linear;
+    const std::uint64_t c_small = std::min<std::uint64_t>(c, 8);
+    const std::size_t context_batched =
+        2 * plane(h, c_small, 2) + ops::gguf::vector_activation_bytes(dim(h), dim(c_small)) +
+        kSlack + (2 * p.layers.size() + 1) * plane(kv, c_small, 2) + linear;
+    const std::size_t context =
+        std::max(2 * plane(h, c, 2) + 3 * plane(kv, c, 2) + linear, context_batched);
     // propose at the widest block: the residual, a branch's planes and scratch, then the tail.
     const std::uint64_t cells = std::uint64_t(max_width) * max_batch;
     const std::uint64_t masks = std::uint64_t(max_width - 1) * max_batch;
     std::size_t projections   = 0;
+    std::size_t mlp_swiglu    = 0;
     for (const auto& layer : p.layers) {
         for (const auto* w : {&layer.query, &layer.key, &layer.value, &layer.output, &layer.gate,
                               &layer.up, &layer.down, &layer.attention_projection,
                               &layer.mlp_projection}) {
             projections = std::max(projections, linear_bytes(*w, dim(cells)));
         }
+        if (layer.gate.policy == layer.up.policy) {
+            mlp_swiglu = std::max(
+                mlp_swiglu, ops::linear_swiglu_pair_workspace_capacity_bytes(
+                                layer.gate.weight.qtype, layer.up.weight.qtype, dim(inner), dim(h),
+                                layer.gate.policy, 1, dim(cells)));
+        }
     }
+    const std::size_t prep_q =
+        ops::gguf::vector_activation_bytes(dim(h), dim(cells)) + kSlack;
     std::size_t window = 0;
     for (std::int32_t width = 2; width <= max_width; ++width) {
         for (std::int32_t batch = 1; batch <= max_batch; ++batch) {
@@ -297,20 +427,24 @@ std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFla
     }
     const std::size_t branch = plane(4 * groups, cells, 4) + plane(h, cells, 2);
     const std::size_t attention =
-        branch + std::max(plane(h, cells, 2) + projections,
+        branch + std::max(plane(h, cells, 2) + prep_q + projections,
                           plane(q, cells, 2) + 2 * plane(kv, cells, 2) + plane(q, cells, 2) +
                               plane(kv, cells, 2) + std::max({projections, window}) +
                               plane(q, cells, 2) + plane(h, cells, 2));
-    const std::size_t mlp = branch + std::max(plane(h, cells, 2) + projections,
-                                              2 * plane(inner, cells, 4) + plane(inner, cells, 2) +
-                                                  plane(h, cells, 2) + projections);
+    const std::size_t mlp =
+        branch + std::max({plane(h, cells, 2) + prep_q + projections,
+                           2 * plane(inner, cells, 4) + plane(inner, cells, 2) +
+                               plane(h, cells, 2) + projections,
+                           plane(inner, cells, 2) + mlp_swiglu + plane(h, cells, 2)});
     std::size_t selector = 0;
     for (std::int32_t width = 2; width <= max_width; ++width) {
         selector = std::max(selector, ops::candidate_selector_path_workspace_capacity_bytes(
                                           width - 1, width - 1, 1, max_batch));
     }
     const std::size_t tail =
-        plane(h, cells, 2) + plane(h, masks, 2) + plane(kCandidates, masks, 4) +
+        plane(h, cells, 2) + plane(h, masks, 2) +
+        ops::gguf::vector_activation_bytes(dim(h), dim(masks)) + kSlack +
+        plane(kCandidates, masks, 4) +
         std::max(plane(vocab, masks, 2) +
                      std::max(head_bytes, ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
                  plane(rank, masks, 2) +

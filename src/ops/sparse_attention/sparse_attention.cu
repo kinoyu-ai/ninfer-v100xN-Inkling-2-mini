@@ -56,7 +56,7 @@ constexpr int kSmallGroup  = 4;
 constexpr int kTopBlocks   = 512;
 constexpr int kTile        = 32;
 constexpr int kRowStride   = kHeadDim + 2; // BF16 elements; 129 words per row spreads the banks
-constexpr int kSplitTokens    = 8;
+constexpr int kSplitTokens    = 16;
 constexpr int kSplitPositions = 2 * kTile;
 constexpr int kMaxPositions   = 4 * kTopBlocks + 3; // the selected blocks and the query's own
 constexpr int kSplits         = (kMaxPositions + kSplitPositions - 1) / kSplitPositions;
@@ -217,7 +217,12 @@ using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
                                        __nv_bfloat16, __half>;
 
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const unsigned u = *reinterpret_cast<const unsigned*>(&pair);
+    return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+#else
     return __bfloat1622float2(pair);
+#endif
 }
 
 __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half22float2(pair); }
@@ -257,6 +262,9 @@ __global__ void __launch_bounds__(Group * 32)
     const int* blocks    = selected + static_cast<std::int64_t>(t) * kTopBlocks;
     const int begin      = Split ? static_cast<int>(blockIdx.z) * kSplitPositions : 0;
     const int end        = Split ? min(total, begin + kSplitPositions) : total;
+    if constexpr (Split) {
+        if (begin >= total) { return; }
+    }
 
     {
         // Lane l holds dimensions l + 32 r, the layout the key rotation used.
@@ -329,36 +337,48 @@ __global__ void __launch_bounds__(Group * 32)
                 value_words[3]    = vw.w;
             }
         } else {
-            const auto* k_pages = static_cast<const Element*>(planes.k);
-            const auto* v_pages = static_cast<const Element*>(planes.v);
-            for (int i = threadIdx.x; i < kTile * (kHeadDim / 2); i += kThreads) {
-                const int row = i / (kHeadDim / 2), pair = i % (kHeadDim / 2);
+            const auto* k_pages         = static_cast<const Element*>(planes.k);
+            const auto* v_pages         = static_cast<const Element*>(planes.v);
+            constexpr int kVecsPerRow   = kHeadDim / 8;
+            for (int i = threadIdx.x; i < kTile * kVecsPerRow; i += kThreads) {
+                const int row   = i / kVecsPerRow;
+                const int vec   = i - row * kVecsPerRow;
                 const int index = base + row;
-                unsigned kw = 0, vw = 0;
+                uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
                 if (index < end) {
-                    const int p               = position_at(blocks, count, tail_begin, index);
+                    const int p = position_at(blocks, count, tail_begin, index);
                     const std::int64_t offset =
                         plane_offset<kHeadDim, Shift>(block_table, planes.heads, kv_head, p,
-                                                      2 * pair);
-                    kw = *reinterpret_cast<const unsigned*>(k_pages + offset);
-                    vw = *reinterpret_cast<const unsigned*>(v_pages + offset);
+                                                      8 * vec);
+                    kw = __ldcg(reinterpret_cast<const uint4*>(k_pages + offset));
+                    vw = __ldcg(reinterpret_cast<const uint4*>(v_pages + offset));
                 }
-                *reinterpret_cast<unsigned*>(&keys[row * kRowStride + 2 * pair])   = kw;
-                *reinterpret_cast<unsigned*>(&values[row * kRowStride + 2 * pair]) = vw;
+                auto* key_words   = reinterpret_cast<unsigned*>(&keys[row * kRowStride + 8 * vec]);
+                auto* value_words = reinterpret_cast<unsigned*>(&values[row * kRowStride + 8 * vec]);
+                key_words[0]      = kw.x;
+                key_words[1]      = kw.y;
+                key_words[2]      = kw.z;
+                key_words[3]      = kw.w;
+                value_words[0]    = vw.x;
+                value_words[1]    = vw.y;
+                value_words[2]    = vw.z;
+                value_words[3]    = vw.w;
             }
         }
         __syncthreads();
         // Lane j scores key base + j for this warp's head.
         float score = -INFINITY;
         if (base + lane < end) {
-            float dot       = 0.0f;
+            float dot0      = 0.0f;
+            float dot1      = 0.0f;
             const Pair* row = reinterpret_cast<const Pair*>(&keys[lane * kRowStride]);
 #pragma unroll 8
             for (int pair = 0; pair < kHeadDim / 2; ++pair) {
                 const float2 k = to_float2(row[pair]);
-                dot = fmaf(query[warp][2 * pair], k.x, fmaf(query[warp][2 * pair + 1], k.y, dot));
+                dot0           = fmaf(query[warp][2 * pair], k.x, dot0);
+                dot1           = fmaf(query[warp][2 * pair + 1], k.y, dot1);
             }
-            score = dot * scale;
+            score = (dot0 + dot1) * scale;
         }
         float tile_max = score;
 #pragma unroll
@@ -849,18 +869,36 @@ __global__ void __launch_bounds__(kTcThreads,
 template <int QHeads>
 __global__ void __launch_bounds__(kHeadDim)
     sparse_attention_merge_kernel(const float* __restrict__ partial,
+                                  const int* __restrict__ first,
+                                  const int* __restrict__ counts,
                                   __nv_bfloat16* __restrict__ out) {
-    const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int t          = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int position   = *first + t;
+    const int count      = counts[t];
+    const int tail_begin = (position + 1) / 4 * 4;
+    const int total      = 4 * count + (position + 1 - tail_begin);
+    const int active     = min(kSplits, (total + kSplitPositions - 1) / kSplitPositions);
     const float* first_split =
         partial + (static_cast<std::int64_t>(t) * kSplits * QHeads + head) * kPartialFloats;
+    if (active <= 0) {
+        out[(static_cast<std::int64_t>(t) * QHeads + head) * kHeadDim + d] =
+            __float2bfloat16_rn(0.0f);
+        return;
+    }
+    if (active == 1) {
+        const float sum = first_split[kHeadDim + 1];
+        out[(static_cast<std::int64_t>(t) * QHeads + head) * kHeadDim + d] =
+            __float2bfloat16_rn(sum > 0.0f ? first_split[d] / sum : 0.0f);
+        return;
+    }
     constexpr std::int64_t kStride = std::int64_t(QHeads) * kPartialFloats;
     float maximum                  = -INFINITY;
-    for (int s = 0; s < kSplits; ++s) {
+    for (int s = 0; s < active; ++s) {
         const float* slot = first_split + s * kStride;
         if (slot[kHeadDim + 1] > 0.0f) maximum = fmaxf(maximum, slot[kHeadDim]);
     }
     float sum = 0.0f, value = 0.0f;
-    for (int s = 0; s < kSplits; ++s) {
+    for (int s = 0; s < active; ++s) {
         const float* slot = first_split + s * kStride;
         if (slot[kHeadDim + 1] > 0.0f) {
             const float weight = __expf(slot[kHeadDim] - maximum);
@@ -1008,7 +1046,7 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                        : q_heads == 16 ? sparse_attention_merge_kernel<16>
                        : q_heads == 18 ? sparse_attention_merge_kernel<18>
                                        : sparse_attention_merge_kernel<kQueryHeads>;
-    merge<<<dim3(tokens, q_heads), kHeadDim, 0, stream>>>(partial, out);
+    merge<<<dim3(tokens, q_heads), kHeadDim, 0, stream>>>(partial, first, counts, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1094,7 +1132,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                           .heads   = heads};
     auto scope       = workspace.scope();
     float* partial_p = nullptr;
-    if (tokens <= kSplitTokens) {
+    if (tokens <= kSplitTokens && (tokens <= 8 || tokens * heads <= 32)) {
         Tensor partial =
             workspace.alloc(DType::FP32, {kPartialFloats, q_heads, kSplits, tokens});
         partial_p = static_cast<float*>(partial.data);

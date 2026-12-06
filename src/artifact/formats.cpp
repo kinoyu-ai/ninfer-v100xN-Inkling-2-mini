@@ -38,6 +38,7 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_IQ4_XS, std::string_view{"gguf_iq4_xs"}},
     std::pair{QType::GGUF_Q4_0, std::string_view{"gguf_q4_0"}},
     std::pair{QType::GGUF_Q5_0, std::string_view{"gguf_q5_0"}},
+    std::pair{QType::GGUF_Q5_1, std::string_view{"gguf_q5_1"}},
     std::pair{QType::GGUF_Q2_0, std::string_view{"gguf_q2_0"}},
     std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
     std::pair{QType::GGUF_NVFP4, std::string_view{"gguf_nvfp4"}},

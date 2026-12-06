@@ -99,4 +99,31 @@ void hyper_connection_expand(const Tensor& x, const Tensor& streams, Tensor& sta
 // BF16 store. Nothing else is written.
 void hyper_connection_stream_mean(const Tensor& stack, Tensor& out, cudaStream_t stream);
 
+// Direct-P2P 16-byte float4 sentinel packet channel for TP2 narrow decode/verify (tokens <= 8).
+// Each rank allocates `hyper_connection_tp2_packet_bytes(hidden)` bytes on its device, initialized
+// once via `hyper_connection_tp2_packet_init`, and passes its local buffer as `pkt_local` and the
+// peer rank's buffer as `pkt_peer`.
+struct Tp2PacketChannel {
+    void* pkt_local = nullptr;
+    void* pkt_peer  = nullptr;
+};
+
+[[nodiscard]] std::size_t hyper_connection_tp2_packet_bytes(std::int32_t hidden);
+void hyper_connection_tp2_packet_init(void* channel, std::int32_t hidden, cudaStream_t stream);
+
+// Lock-free 16-byte float4 sentinel direct-P2P TP2 AllReduce over `my_partial` (FP32 [hidden, T],
+// 1 <= T <= 8), fused with `hyper_connection_write_read`. When `round_bf16` is true, the FP32
+// rank-order sum is rounded to BF16 before adding to `stack` (matching StoreBf16 mixer partials);
+// when false, the FP32 sum is added directly (matching StoreFp32 MoE partials).
+void hyper_connection_tp2_packet_ar_write_read(
+    const Tensor& my_partial, bool round_bf16, const Tp2PacketChannel& channel, Tensor& stack,
+    const Tensor& previous_inject, const HyperConnectionWeights& weights, float eps,
+    WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights, cudaStream_t stream);
+
+// Lock-free 16-byte float4 sentinel direct-P2P TP2 AllReduce over `my_partial` (FP32 [hidden, T],
+// 1 <= T <= 8), fused with `hyper_connection_write` (used before PLE or pass boundaries).
+void hyper_connection_tp2_packet_ar_write(const Tensor& my_partial, bool round_bf16,
+                                          const Tp2PacketChannel& channel, Tensor& stack,
+                                          const Tensor& inject_weights, cudaStream_t stream);
+
 } // namespace ninfer::ops

@@ -578,3 +578,62 @@ each). SIMT time over tensor-core time, above 1 where tensor cores are faster:
 Ampere and Blackwell cards take tensor cores for `bf16`, `fp16` and `bf16p`; Turing cards for every
 storage that the kernel decodes to FP16 tiles (all but `bf16` and `bf16p`, whose BF16 MMAs Turing
 emulates). Volta emulates every MMA and keeps the SIMT kernel. The RTX 5080's `bf16p` margin is 3%.
+
+## Speed on two Tesla V100s (`sm_70`)
+
+This branch (`qwen4-35b-a3b-v100`) adds `Q5_1` n-gram table support (for Unsloth's `UD-Q5_K_XL` second shard, 14,648 MiB held 100% in host RAM) and Volta (`sm_70`) TP2 + DFlash2 decode optimizations while preserving non-Volta and other-model code paths:
+
+- **TP2 direct-P2P packet exchange & sharded DFlash2/proposal heads:** removes the duplicate full output head on rank 0 (`426.1 MiB` free VRAM after startup at 512K context with `d=7`), shards `candidate_topk` across ranks, and fuses TP2 AllReduce with hyper-connection write/read.
+- **Native Volta (`sm_70`) DFlash2 drafter & low-spill kernels:** zero-spill `sm_70` sliding-window attention split-partial kernel, zero-spill `candidate_topk`, 1-launch GGUF `linear_swiglu`, batched `linear_together`, and fused `rmsnorm_quantize`.
+- **SMEM Split-K hyper-connection kernels (`kLowrank == 256`):** coalesced `ld.global.cs.v4.u32` down/up-mix kernels with bank-conflict-free shared-memory staging (`0 B` spill) cutting L2 traffic by ~4×.
+- **Long-context & MoE/GDN Volta tuning:** multi-token `qsa_score_multi_kernel` capped to `<= 160` CTAs (eliminating empty CTAs at 512K context), Volta bit-shift BF16 unpacking in `moe_route`, `uint4` staging in `sparse_attention`, precomputed reciprocals in GDN recurrence, and `Q5_K` cooperative schedule calibration in `device_profiles.json`.
+
+### Build and run (2× Tesla V100-SXM2-16GB, CUDA 12.8)
+
+```bash
+cmake -S . -B build-sm70 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DNINFER_USE_SYSTEM_FFMPEG=ON
+cmake --build build-sm70 --target ninfer-multicall -j 6
+
+# Serve UD-Q5_K_XL + RadixArk/Qwen4-35B-A3B-Dflash2 (Q8_0) at 512K context with RAM Q5_1 n-gram table:
+./build-sm70/apps/ninfer-serve models/qwen4_35b_a3b_ud_q5_k_xl_dflash2.ninfer \
+  --model-id qwen4-35b-a3b \
+  --devices 0,1 --tensor-parallel \
+  --max-concurrency 1 --max-context 524288 --kv-capacity 524288 --kv-dtype bf16 \
+  --ngram-table models/qwen4_35b_a3b_ngram_q5_1.ninfer --ngram-residency ram \
+  --spec dflash2 --draft-tokens 7 --draft-min-p 0.6
+```
+
+### Verified benchmarks (2× Tesla V100-SXM2-16GB, 150 W cap, CUDA 12.8, 512K context)
+
+Hardware: 2× Tesla V100-SXM2-16GB (NVLink, 150 W power limit per GPU, driver 580.196.07, CUDA 12.8.93, `sm_70` build). Artifact: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q5_K_XL`, 26.5 GiB across TP2) with `RadixArk/Qwen4-35B-A3B-Dflash2` (`Q8_0`) attached and `Q5_1` n-gram table in RAM (`14,648 MiB`, 100% RAM residency, 0 stalls). Sparse-attention KV resides in pinned host memory (`10,240 MiB` in `bf16`, `5,280 MiB` in `int8`) with active blocks cached on GPU. All 19 affected CUDA operator unit tests pass (`100%`).
+
+**BF16 KV (`--kv-dtype bf16`, `426.1 MiB` free VRAM with DFlash2 `d=7`):**
+
+| Prompt (`examples/cli/messages/`) | Effort | Max new | Mode | Prefill, tok/s | Decode, tok/s | Accepted, tok/round | Greedy match vs `none` |
+|---|---|---:|---|---:|---:|---:|---|
+| `long_decode_aime26_01.json` | high | 1024 | `none` | 1.13k | 114.0 | — | baseline |
+| `long_decode_aime26_01.json` | high | 1024 | `mtp` (`d=2, min_p=0.5`) | 1.23k | 198.2 | 2.59 | Graph == Eager |
+| `long_decode_aime26_01.json` | high | 1024 | `dflash2` (`d=7, min_p=0.0`) | 1.23k | 327.1 | 6.33 | 100% byte-exact |
+| `long_decode_aime26_01.json` | high | 1024 | `dflash2` (`d=7, min_p=0.6`) | 1.23k | **335.6** | 6.05 | 100% byte-exact |
+| `scenario_code_python.json` | high | 512 | `none` | 997.1 | 114.4 | — | baseline |
+| `scenario_code_python.json` | high | 512 | `mtp` (`d=2, min_p=0.5`) | 999.2 | 167.0 | 2.09 | — |
+| `scenario_code_python.json` | high | 512 | `dflash2` (`d=7, min_p=0.6`) | 995.9 | **192.1** | 2.80 | 100% byte-exact |
+| `scenario_code_python.json` | off | 256 | `none` | 993.7 | 113.9 | — | baseline |
+| `scenario_code_python.json` | off | 256 | `dflash2` (`d=7, min_p=0.6`) | 1.00k | **213.0** | 3.45 | 100% byte-exact |
+| `text_code_review.json` | high | 512 | `dflash2` (`d=7, min_p=0.6`) | 752.4 | **198.7** | — | — |
+| `scenario_story_en_mystery.json` | high | 512 | `none` | 1.05k | 114.7 | — | baseline |
+| `scenario_story_en_mystery.json` | high | 512 | `dflash2` (`d=7, min_p=0.6`) | 1.05k | **157.9** | 2.15 | 100% byte-exact |
+| `long_niah_8k.json` | high | 256 | `dflash2` (`d=7, min_p=0.6`) | 2.42k | 162.1 | — | — |
+
+**INT8 KV (`--kv-dtype int8`, `530.1 MiB` free VRAM with DFlash2 `d=7`):**
+
+| Prompt (`examples/cli/messages/`) | Effort | Max new | Mode | Prefill, tok/s | Decode, tok/s | Accepted, tok/round | Greedy match vs `none` |
+|---|---|---:|---|---:|---:|---:|---|
+| `long_decode_aime26_01.json` | high | 1024 | `none` | 1.22k | 113.1 | — | baseline |
+| `long_decode_aime26_01.json` | high | 1024 | `dflash2` (`d=7, min_p=0.6`) | 1.23k | **330.3** | 6.03 | 100% byte-exact |
+| `scenario_code_python.json` | high | 512 | `dflash2` (`d=7, min_p=0.6`) | 957.6 | **201.1** | — | — |
+| `scenario_code_python.json` | off | 256 | `dflash2` (`d=7, min_p=0.6`) | 1.00k | **204.7** | — | — |
+| `long_niah_8k.json` | high | 256 | `dflash2` (`d=7, min_p=0.6`) | 2.40k | 174.1 | — | — |

@@ -63,6 +63,16 @@ __device__ __forceinline__ float warp_sum(float value) {
 }
 
 __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    out[0] = __uint_as_float(v.x << 16);
+    out[1] = __uint_as_float(v.x & 0xFFFF0000u);
+    out[2] = __uint_as_float(v.y << 16);
+    out[3] = __uint_as_float(v.y & 0xFFFF0000u);
+    out[4] = __uint_as_float(v.z << 16);
+    out[5] = __uint_as_float(v.z & 0xFFFF0000u);
+    out[6] = __uint_as_float(v.w << 16);
+    out[7] = __uint_as_float(v.w & 0xFFFF0000u);
+#else
     const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&v);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -70,6 +80,7 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
         out[2 * i]     = f.x;
         out[2 * i + 1] = f.y;
     }
+#endif
 }
 
 template <typename Input>
@@ -308,23 +319,25 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // input load is unconditional (a column past the chunk's last token reads that token again), so
 // the loads go out together instead of each step waiting on its own, and only the kept columns'
 // sums are reduced and stored. A column's sum is the same at every Columns.
-template <class G, typename Input, bool Select, bool Staged, int Columns>
-__global__ void __launch_bounds__(kRowWarps * 32)
+template <class G, typename Input, bool Select, bool Staged, int Columns, int RowWarps = kRowWarps,
+          bool Experts256 = false>
+__global__ void __launch_bounds__(RowWarps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
                             float* __restrict__ logits, unsigned int* __restrict__ done,
                             int* __restrict__ ids, float* __restrict__ weights,
                             float* __restrict__ shared, ExpertRouteBias held,
                             LogitUpdate update) {
-    const int row    = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
+    const int row    = blockIdx.x * RowWarps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
     const int t0     = blockIdx.y * kColumnChunk;
     const int count  = min(kColumnChunk, tokens - t0);
     const bool owned = row <= experts;
-    if (!Select && !Staged && !owned) { return; }
+    constexpr int kRowVectors  = G::kHidden * static_cast<int>(sizeof(Input)) / 16;
+    constexpr bool kStageInput = Staged && (Columns * kRowVectors * 16 <= 40960);
+    if (!Select && !kStageInput && !owned) { return; }
     // The staged inputs: count rows of G::kHidden values, 16-byte vectors.
-    constexpr int kRowVectors = G::kHidden * static_cast<int>(sizeof(Input)) / 16;
-    __shared__ uint4 staged[Staged ? kStagedTokens * kRowVectors : 1];
+    __shared__ uint4 staged[kStageInput ? Columns * kRowVectors : 1];
     // Every weight load of the lane is in flight before the first product (and the staging).
     uint4 wv[G::kVectorsPerLane];
     if (owned) {
@@ -333,10 +346,10 @@ __global__ void __launch_bounds__(kRowWarps * 32)
 #pragma unroll
         for (int i = 0; i < G::kVectorsPerLane; ++i) { wv[i] = __ldg(w + lane + 32 * i); }
     }
-    if constexpr (Staged) {
+    if constexpr (kStageInput) {
         const auto* x =
             reinterpret_cast<const uint4*>(m + static_cast<std::int64_t>(t0) * G::kHidden);
-        for (int v = threadIdx.x; v < count * kRowVectors; v += kRowWarps * 32) {
+        for (int v = threadIdx.x; v < count * kRowVectors; v += RowWarps * 32) {
             staged[v] = x[v];
         }
         __syncthreads();
@@ -352,7 +365,7 @@ __global__ void __launch_bounds__(kRowWarps * 32)
             for (int j = 0; j < Columns; ++j) {
                 const int c = min(j, count - 1);
                 float x[8];
-                if constexpr (Staged) {
+                if constexpr (kStageInput) {
                     load_input(reinterpret_cast<const Input*>(staged) +
                                    static_cast<std::int64_t>(c) * G::kHidden + 8 * v,
                                x);
@@ -389,9 +402,14 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         }
         __syncthreads();
         if (!last) { return; }
-        for (int t = threadIdx.x >> 5; t < count; t += kRowWarps) {
-            select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
-                          lane, ids, weights, shared, held);
+        for (int t = threadIdx.x >> 5; t < count; t += RowWarps) {
+            if constexpr (Experts256) {
+                select_token<G, 8>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
+                                   lane, ids, weights, shared, held);
+            } else {
+                select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
+                              lane, ids, weights, shared, held);
+            }
         }
         if (threadIdx.x == 0) { *done = 0; }
     }
@@ -516,26 +534,47 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         auto* ids_p     = static_cast<int*>(ids.data);
         auto* weights_p = static_cast<float*>(weights.data);
         auto* shared_p  = static_cast<float*>(shared.data);
-        const dim3 grid(static_cast<unsigned>((experts + 1 + kRowWarps - 1) / kRowWarps),
-                        static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
         // One column chunk with a counter: the GEMV's last CTA selects.
         const bool fused = done != nullptr && tokens <= kColumnChunk;
+        const DeviceTier tier = current_device_tier();
         const bool staged =
-            tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
+            (tokens <= kStagedTokens && tier == DeviceTier::Blackwell) ||
+            (tier == DeviceTier::Volta && m.dtype == DType::BF16 && tokens >= 3 &&
+             tokens <= kColumnChunk);
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
-            // The fewest columns that hold a chunk: a narrow call's loads are its own.
-            const auto with = [&]<int Columns>() {
-                auto* const kernel = staged
-                                         ? moe_route_logits_kernel<G, Input, Select, true, Columns>
-                                         : moe_route_logits_kernel<G, Input, Select, false, Columns>;
-                kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p,
-                                                            done, ids_p, weights_p, shared_p, held,
-                                                            lowrank);
+            // Cover all SMs cleanly on 256-expert models (257 CTAs at T=1, 129 at T>1) instead of
+            // leaving SMs idle with 65 CTAs.
+            const auto with = [&]<int Columns, int RowWarps, bool Experts256>() {
+                const dim3 gdim(static_cast<unsigned>((experts + 1 + RowWarps - 1) / RowWarps),
+                                static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
+                auto* const kernel =
+                    staged ? moe_route_logits_kernel<G, Input, Select, true, Columns, RowWarps,
+                                                     Experts256>
+                           : moe_route_logits_kernel<G, Input, Select, false, Columns, RowWarps,
+                                                     Experts256>;
+                kernel<<<gdim, RowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p,
+                                                           done, ids_p, weights_p, shared_p, held,
+                                                           lowrank);
             };
-            if (tokens == 1) { return with.template operator()<1>(); }
-            if (tokens == 2) { return with.template operator()<2>(); }
-            if (tokens <= 4) { return with.template operator()<4>(); }
-            with.template operator()<kColumnChunk>();
+            const auto pick_warps = [&]<int Columns>() {
+                if (experts <= 256) {
+                    if constexpr (Columns == 1) {
+                        return with.template operator()<1, 1, true>();
+                    } else if constexpr (Columns == 2) {
+                        return with.template operator()<2, 2, true>();
+                    }
+                    return with.template operator()<Columns, kRowWarps, true>();
+                }
+                with.template operator()<Columns, kRowWarps, false>();
+            };
+            if (tokens == 1) { return pick_warps.template operator()<1>(); }
+            if (tokens == 2) { return pick_warps.template operator()<2>(); }
+            if (tokens == 3) { return pick_warps.template operator()<3>(); }
+            if (tokens == 4) { return pick_warps.template operator()<4>(); }
+            if (tokens == 5) { return pick_warps.template operator()<5>(); }
+            if (tokens == 6) { return pick_warps.template operator()<6>(); }
+            if (tokens == 7) { return pick_warps.template operator()<7>(); }
+            pick_warps.template operator()<kColumnChunk>();
         };
         if (m.dtype == DType::FP32) {
             const auto* x = static_cast<const float*>(m.data);

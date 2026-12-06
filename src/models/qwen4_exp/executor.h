@@ -81,8 +81,11 @@ struct ExecutorOptions {
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
     // what one decode or verification call reads), the ones the indexer selected most recently.
-    // A prompt chunk reads one layer's KV from a staging copy on the device.
+    // A prompt chunk reads one layer's KV from a staging copy or shared streaming pool on device.
     std::uint32_t kv_resident = 0;
+    // Store QSA indexer pooled block keys as FP16 instead of FP32, halving state VRAM and decode
+    // scan bandwidth at long contexts (and enabling Volta FP16 Tensor Core prefill scoring).
+    bool indexer_fp16 = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
@@ -298,9 +301,11 @@ public:
     // The most logit rows one pass leaves.
     [[nodiscard]] std::uint32_t max_logit_rows() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
-    // leaves their logits in logits(), one column per sequence in that order. The experts read
-    // their weights once for the whole batch; each sequence's mixers run on its own state.
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // leaves their logits in logits(), one column per sequence in that order. When `argmax_only`
+    // is true and supports_greedy_argmax() holds, TP2 direct-P2P packet argmax computes the exact
+    // global greedy winners in greedy_argmax() without gathering full logits over PCIe.
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                bool argmax_only = false);
     // Copies the sequence's recurrent state into `out`, and back; both wait for the copies.
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
@@ -364,13 +369,15 @@ public:
     // they were until commit(). `widths` gives each sequence's token count; without it every
     // sequence has the same width, tokens.size() / sequences.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {}, bool argmax_only = false);
     // Keeps the first `columns[i]` (1..its verified width) tokens of the last verify() of
     // `sequences[i]`, which lists the verified sequences in their order: each sequence's state is
     // then what feeding those tokens would have left, and its MTP block has run their cells (or
     // its DFlash2 ring holds their context).
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> columns);
 
+    [[nodiscard]] bool supports_greedy_argmax() const noexcept;
+    [[nodiscard]] Tensor greedy_argmax(std::uint32_t rows) const;
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
     [[nodiscard]] std::size_t head_rank() const noexcept;
     [[nodiscard]] ExpertCacheStats expert_cache_stats() const noexcept;

@@ -8,6 +8,7 @@
 #include "ops/common/bf16_vector.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cuda_bf16.h>
 
@@ -83,6 +84,18 @@ __launch_bounds__(256) __global__
         const std::int64_t i = n - 1;
         x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) * sigmoid(__bfloat162float(gate[i])));
     }
+}
+
+__launch_bounds__(32) __global__
+    void sigmoid_gate_mul_q8_kernel(const __nv_bfloat162* gate, __nv_bfloat162* x,
+                                    std::int32_t total_pairs, gguf::Q8Sink q8) {
+    const int pair = static_cast<int>(blockIdx.x) * 32 + static_cast<int>(threadIdx.x);
+    if (pair >= total_pairs) { return; }
+    const __nv_bfloat162 v = sigmoid_gate_mul_pair(gate[pair], x[pair]);
+    x[pair]                = v;
+    const float2 vf        = __bfloat1622float2(v);
+    const int elem         = 2 * pair;
+    q8.pair(vf.x, vf.y, elem % q8.k, elem / q8.k);
 }
 
 } // namespace ninfer::ops

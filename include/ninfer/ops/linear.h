@@ -142,7 +142,7 @@ struct LinearInto {
  * weight plane. `workspace` is sized for the largest problem's linear_workspace_capacity_bytes().
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const void* vector_input = nullptr);
 
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and
 // the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a projection is one.

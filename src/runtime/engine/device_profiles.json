@@ -1058,6 +1058,7 @@
         "gdn_two_stage/h32": [[48, ""], [2147483647, "on"]],
         "gdn_two_stage/h48": [[48, ""], [2147483647, "on"]],
         "gguf_moe_up/q4_k": [[4, ""]],
+        "gguf_moe_up/q5_k": [[2, ""], [4, "cooperative"]],
         "gguf_moe_up/q6_k": [[2, ""], [4, "cooperative"]],
         "gguf_moe_vector/q4_k": [[8, ""]],
         "gguf_moe_vector/q6_k": [[1, ""], [2, "cooperative"], [4, ""], [8, "cooperative"]],

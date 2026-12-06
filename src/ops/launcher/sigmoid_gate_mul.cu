@@ -51,4 +51,17 @@ void sigmoid_gate_mul_launch(const Tensor& gate, Tensor& x, cudaStream_t stream)
     CUDA_CHECK(cudaGetLastError());
 }
 
+void sigmoid_gate_mul_quantize_launch(const Tensor& gate, Tensor& x, void* vector_input,
+                                      std::int32_t k, bool transposed, cudaStream_t stream) {
+    const std::int64_t n = x.numel();
+    const auto columns   = static_cast<int>(n / k);
+    const auto pairs     = static_cast<std::int32_t>(n / 2);
+    const auto grid      = static_cast<unsigned int>(div_up(pairs, std::int32_t{32}));
+    const gguf::Q8Sink q8 = gguf::make_q8_sink(vector_input, k, columns, transposed);
+    sigmoid_gate_mul_q8_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const __nv_bfloat162*>(gate.data), static_cast<__nv_bfloat162*>(x.data), pairs,
+        q8);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

@@ -127,6 +127,26 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
                 return true;
             }
         }
+        if (q.ne[1] == 8 && k.ne[1] == 1) {
+            if (axes == 1) {
+                launch_fixed<RopeKernelMode::Text1D, 8, 1>(positions, &q, &k, stream);
+                return true;
+            }
+            if (axes == 3) {
+                launch_fixed<RopeKernelMode::TextMrope, 8, 1>(positions, &q, &k, stream);
+                return true;
+            }
+        }
+        if (q.ne[1] == 12 && k.ne[1] == 1) {
+            if (axes == 1) {
+                launch_fixed<RopeKernelMode::Text1D, 12, 1>(positions, &q, &k, stream);
+                return true;
+            }
+            if (axes == 3) {
+                launch_fixed<RopeKernelMode::TextMrope, 12, 1>(positions, &q, &k, stream);
+                return true;
+            }
+        }
     }
     if (axes == 2 && rotary_dim == 72 && theta == 10'000.0F && q.ne[1] == 16 && k.ne[1] == 16) {
         launch_fixed<RopeKernelMode::Vision2D, 16, 16>(positions, &q, &k, stream);

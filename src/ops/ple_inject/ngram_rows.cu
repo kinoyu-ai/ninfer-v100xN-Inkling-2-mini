@@ -77,6 +77,33 @@ __global__ void __launch_bounds__(kMaxRowWidth)
     embedding[row * width + j] = __float2bfloat16_rn(scale * float(code));
 }
 
+constexpr std::int32_t kQ5_1BlockBytes = 24;
+
+__global__ void __launch_bounds__(kMaxRowWidth)
+    ngram_q5_1_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t row_count,
+                           __nv_bfloat16* __restrict__ embedding) {
+    const std::int64_t row = blockIdx.x;
+    const int width        = blockDim.x;
+    const int j            = threadIdx.x;
+    if (row >= row_count) return;
+    const std::uint8_t* block =
+        rows + row * (width / 32 * kQ5_1BlockBytes) + (j / 32) * kQ5_1BlockBytes;
+    __half_raw d_raw, m_raw;
+    d_raw.x                = static_cast<unsigned short>(block[0] | (block[1] << 8));
+    m_raw.x                = static_cast<unsigned short>(block[2] | (block[3] << 8));
+    const float d          = __half2float(__half(d_raw));
+    const float m          = __half2float(__half(m_raw));
+    const std::uint32_t qh = static_cast<std::uint32_t>(block[4]) |
+                             (static_cast<std::uint32_t>(block[5]) << 8) |
+                             (static_cast<std::uint32_t>(block[6]) << 16) |
+                             (static_cast<std::uint32_t>(block[7]) << 24);
+    const int i                = j & 31;
+    const int lo               = i < 16 ? (block[8 + i] & 0xF) : (block[8 + i - 16] >> 4);
+    const int hi               = static_cast<int>((qh >> i) & 1U) << 4;
+    const int code             = lo | hi;
+    embedding[row * width + j] = __float2bfloat16_rn(fmaf(d, static_cast<float>(code), m));
+}
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("ngram_embed_rows: ") + message); }
 }
@@ -101,6 +128,8 @@ std::uint32_t ngram_row_bytes(NgramRowFormat format, std::uint32_t width) {
         return width / 32 * kIq4NlBlockBytes;
     case NgramRowFormat::Q8_0:
         return width / 32 * kQ8_0BlockBytes;
+    case NgramRowFormat::Q5_1:
+        return width / 32 * kQ5_1BlockBytes;
     }
     throw std::invalid_argument("ngram_row_bytes: unknown format");
 }
@@ -138,6 +167,8 @@ void ngram_embed_rows(const Tensor& rows, NgramRowFormat format, std::int32_t he
         ngram_iq4nl_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     } else if (format == NgramRowFormat::Q8_0) {
         ngram_q8_0_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
+    } else if (format == NgramRowFormat::Q5_1) {
+        ngram_q5_1_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     } else {
         ngram_fp8_rows_kernel<<<grid, block, 0, stream>>>(in, row_count, out);
     }

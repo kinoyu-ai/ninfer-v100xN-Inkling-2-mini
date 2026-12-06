@@ -29,10 +29,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     };
 
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_moe_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
+    add("gguf_moe_up/q5_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
     // The MoE vector products' columns a pass per block type and row form: one against the
     // requested chunk. Q2_K and IQ2_XS rows have no spread form.

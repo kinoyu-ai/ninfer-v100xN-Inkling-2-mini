@@ -469,7 +469,8 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         };
         std::vector<Activation> activations;
         if (quantized_x != nullptr) {
-            activations.push_back({nullptr, transposed(*products.front().weight, t), quantized_x});
+            activations.push_back({products.front().weight->input_columns,
+                                   transposed(*products.front().weight, t), quantized_x});
         }
         std::vector<GgufVectorProduct> queued;
         queued.reserve(products.size());
@@ -658,6 +659,21 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
         require_gguf(*up, "gguf swiglu up");
         if (gate.n != rows || up->n != rows || up->k != gate.k) {
             throw std::invalid_argument("gguf swiglu: gate and up must both be [N,K]");
+        }
+        if (gate.qtype == up->qtype && gate.input_columns == up->input_columns &&
+            !detail::sm70::takes(t) && t <= gguf::vector_columns(gguf_type(gate.qtype))) {
+            const void* vector_input = quantized_x;
+            if (vector_input == nullptr || gate.input_columns != nullptr) {
+                void* own = workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;
+                gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), gate.k,
+                                                 t, gate.input_columns, own, stream,
+                                                 transposed(gate, t));
+                vector_input = own;
+            }
+            gguf::vector_swiglu(gguf_type(gate.qtype), gate.qdata, row_bytes(gate), rows, gate.k,
+                                vector_input, t, static_cast<__nv_bfloat16*>(out.data), rows,
+                                stream, activation, up->qdata);
+            return;
         }
         up_rows = *up;
     }

@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
+#include "ops/common/device_tier.h"
 #include "ops/softmax_attention/sliding_window/kernel.cuh"
 
 #include <algorithm>
@@ -159,8 +160,33 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
             2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
         if (plan.warps != Warps)
             throw std::invalid_argument("sliding_window_attention: inconsistent query layout");
+        const bool volta = current_device_tier() == DeviceTier::Volta;
+        constexpr int RowTiles = (Tokens * G::kGroup + 15) / 16;
         // Window determines visibility and ring addressing, not the MMA storage layout.
         const auto partial = [&]<bool Direct>() {
+            if (volta) {
+                const dim3 grid(G::kKV * RowTiles, Direct ? 1 : plan.split_capacity, q.ne[3]);
+                sliding_window_attention_sm70_split_partial_kernel<G, Tokens, KeyBlock, Direct>
+                    <<<grid, 128, SmemBytes, stream>>>(
+                        static_cast<const __nv_bfloat16*>(q.data),
+                        static_cast<const __nv_bfloat16*>(query_k.data),
+                        static_cast<const __nv_bfloat16*>(query_v.data),
+                        static_cast<const std::int32_t*>(positions.data),
+                        static_cast<const std::int32_t*>(valid_columns.data),
+                        static_cast<const std::int32_t*>(lanes.data),
+                        static_cast<const __nv_bfloat16*>(context.k.data),
+                        static_cast<const __nv_bfloat16*>(context.v.data),
+                        static_cast<int>(context.padded_capacity), plan.window - 1, plan.causal,
+                        plan.max_context, Direct ? 1 : plan.split_capacity, scale,
+                        static_cast<float*>(partial_acc.data),
+                        static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                        static_cast<__nv_bfloat16*>(out.data));
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if constexpr (!kBuildPostVolta) {
+                return;
+            } else {
             const dim3 grid(G::kKV, Direct ? 1 : plan.split_capacity, q.ne[3]);
             CUDA_CHECK(pdl::launch_consumer(
                 {dim3(grid), dim3(Warps * 32), SmemBytes, stream},
@@ -174,33 +200,17 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                 static_cast<const __nv_bfloat16*>(context.k.data),
                 static_cast<const __nv_bfloat16*>(context.v.data),
                 static_cast<int>(context.padded_capacity), plan.window - 1, plan.causal,
-                plan.max_context, 1, scale, static_cast<float*>(partial_acc.data),
-                static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                static_cast<__nv_bfloat16*>(out.data)));
+                plan.max_context, Direct ? 1 : plan.split_capacity, scale,
+                static_cast<float*>(partial_acc.data), static_cast<float*>(partial_m.data),
+                static_cast<float*>(partial_l.data), static_cast<__nv_bfloat16*>(out.data)));
             CUDA_CHECK(cudaGetLastError());
+            }
         };
         if (direct) {
             partial.template operator()<true>();
             return;
         }
-
-        const dim3 partial_grid(G::kKV, plan.split_capacity, q.ne[3]);
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(partial_grid), dim3(Warps * 32), SmemBytes, stream},
-            sliding_window_attention_split_partial_kernel<G, Tokens, Warps, KeyBlock, false>,
-            static_cast<const __nv_bfloat16*>(q.data),
-            static_cast<const __nv_bfloat16*>(query_k.data),
-            static_cast<const __nv_bfloat16*>(query_v.data),
-            static_cast<const std::int32_t*>(positions.data),
-            static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<const std::int32_t*>(lanes.data),
-            static_cast<const __nv_bfloat16*>(context.k.data),
-            static_cast<const __nv_bfloat16*>(context.v.data),
-            static_cast<int>(context.padded_capacity), plan.window - 1, plan.causal,
-            plan.max_context, plan.split_capacity, scale, static_cast<float*>(partial_acc.data),
-            static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-            static_cast<__nv_bfloat16*>(out.data)));
-        CUDA_CHECK(cudaGetLastError());
+        partial.template operator()<false>();
 
         // Honour plan.reduce_warps rather than hardcoding one warp. The planner sets four for
         // window 2048 and validate_plan() checks it, but the launch used to ignore it, so the

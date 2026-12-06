@@ -197,6 +197,99 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
     return failures;
 }
 
+int run_topk_sharded(const std::vector<int>& shard_rows, int valid, int columns, bool fp32,
+                     std::uint32_t seed, bool nan_column) {
+    int rows = 0;
+    for (int r : shard_rows) { rows += r; }
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0F, 4.0F);
+    std::vector<float> logits(std::size_t(rows) * columns);
+    for (auto& v : logits) { v = normal(rng); }
+    if (!fp32) { round_to_bf16(logits); }
+    for (int u = 0; u < columns; ++u) {
+        float* column   = logits.data() + std::size_t(u) * rows;
+        const float top = *std::max_element(column, column + valid);
+        // Place ties spanning across shards as well as NaN, -inf, and out-of-domain high logits.
+        int off = 0;
+        for (int s = 0; s < int(shard_rows.size()); ++s) {
+            if (off < valid) { column[off] = top; }
+            if (off + shard_rows[s] - 1 < valid) { column[off + shard_rows[s] - 1] = top; }
+            off += shard_rows[s];
+        }
+        column[(u * 31 + 17) % valid] = std::numeric_limits<float>::quiet_NaN();
+        column[(u * 61 + 5) % valid]  = -std::numeric_limits<float>::infinity();
+        if (valid < rows) { column[valid] = top + 100.0F; }
+        if (nan_column && u == columns - 1) {
+            for (int v = 0; v < rows; ++v) { column[v] = std::numeric_limits<float>::quiet_NaN(); }
+        }
+    }
+    const int shards = static_cast<int>(shard_rows.size());
+    GuardedDeviceBuffer sids(std::size_t(shards) * columns * 16 * 4);
+    GuardedDeviceBuffer sscores(std::size_t(shards) * columns * 16 * 4);
+    GuardedDeviceBuffer ids(std::size_t(columns) * 16 * 4), scores(std::size_t(columns) * 16 * 4);
+    const std::size_t capacity = ops::candidate_topk_workspace_capacity_bytes(columns);
+    GuardedDeviceBuffer scratch(capacity);
+    WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
+    int offset = 0;
+    for (int s = 0; s < shards; ++s) {
+        const int sr = shard_rows[s];
+        std::vector<float> slice(std::size_t(sr) * columns);
+        for (int u = 0; u < columns; ++u) {
+            std::copy_n(logits.data() + std::size_t(u) * rows + offset, sr,
+                        slice.data() + std::size_t(u) * sr);
+        }
+        DeviceBuffer dl = fp32 ? to_device(slice) : to_device_bf16(slice);
+        Tensor tl(dl.p, fp32 ? DType::FP32 : DType::BF16, {sr, columns});
+        Tensor si(static_cast<std::int32_t*>(sids.data()) + std::size_t(s) * columns * 16,
+                  DType::I32, {16, columns});
+        Tensor ss(static_cast<float*>(sscores.data()) + std::size_t(s) * columns * 16,
+                  DType::FP32, {16, columns});
+        const int valid_local = std::clamp(valid - offset, 0, sr);
+        ops::candidate_topk_shard(tl, valid_local, offset, si, ss, workspace, nullptr);
+        offset += sr;
+    }
+    Tensor tsids(sids.data(), DType::I32, {16, columns, shards});
+    Tensor tsscores(sscores.data(), DType::FP32, {16, columns, shards});
+    Tensor ti(ids.data(), DType::I32, {16, columns});
+    Tensor ts(scores.data(), DType::FP32, {16, columns});
+    ops::candidate_topk_merge(tsids, tsscores, ti, ts, nullptr);
+    cuda_synchronize();
+
+    std::vector<std::int32_t> expected_ids;
+    std::vector<float> expected_scores;
+    for (int u = 0; u < columns; ++u) {
+        std::vector<int> order;
+        for (int v = 0; v < valid; ++v) {
+            if (!std::isnan(logits[std::size_t(u) * rows + v])) { order.push_back(v); }
+        }
+        const auto value = [&](int v) { return logits[std::size_t(u) * rows + v]; };
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return value(a) > value(b) || (value(a) == value(b) && a < b);
+        });
+        for (int k = 0; k < 16; ++k) {
+            if (k < int(order.size())) {
+                expected_ids.push_back(order[k]);
+                expected_scores.push_back(value(order[k]));
+            } else {
+                expected_ids.push_back(0);
+                expected_scores.push_back(-std::numeric_limits<float>::infinity());
+            }
+        }
+    }
+    const std::string label = "candidate_topk_sharded S=" + std::to_string(shards) +
+                              " U=" + std::to_string(columns) + (fp32 ? " fp32" : " bf16");
+    int failures = verify_exact((label + " ids").c_str(),
+                                from_device<std::int32_t>(ids.data(), expected_ids.size()),
+                                expected_ids);
+    failures += verify_exact((label + " scores").c_str(),
+                             from_device<float>(scores.data(), expected_scores.size()),
+                             expected_scores);
+    failures += sids.verify_guards(label + " sids") + sscores.verify_guards(label + " sscores") +
+                ids.verify_guards(label + " ids") + scores.verify_guards(label + " scores") +
+                scratch.verify_guards(label + " workspace");
+    return failures;
+}
+
 // --- candidate_selector_path over Q4_0 codebooks -----------------------------------------------
 
 constexpr int kCandidates = 16, kRank = 256, kCodebookRows = 248320, kRowBytes = 144;
@@ -390,6 +483,10 @@ int main() {
         failures += run_topk(248320, 248077, 7, true, 501U, false);
         failures += run_topk(248320, 248077, 56, false, 502U, true);
         failures += run_topk(16, 16, 3, true, 503U, true);
+        failures += run_topk_sharded({124160, 124160}, 248077, 7, false, 510U, true);
+        failures += run_topk_sharded({123136, 125184}, 248077, 6, true, 511U, false);
+        failures += run_topk_sharded({10, 10, 10}, 22, 4, false, 512U, true);
+        failures += run_topk_sharded({64, 64, 64, 64}, 130, 5, true, 513U, false);
         for (const int steps : {3, 7}) {
             for (const int batch : {1, 2, 8}) {
                 failures += run_selector_q4(steps, batch, 700U + steps * 10 + batch);

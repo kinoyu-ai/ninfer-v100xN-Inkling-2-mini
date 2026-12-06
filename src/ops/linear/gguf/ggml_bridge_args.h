@@ -57,6 +57,8 @@ struct MoeDecodePrepArgs {
     int k = 2560, tokens   = 0;
     const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a); none at 0 slots
     int slots = 0, per_token = 10;
+    // Optional half-open range filter [expert_begin, expert_end) when expert_end >= 0.
+    int expert_begin = 0, expert_end = -1;
     MoeDecodeRecord* records = nullptr; // [slots]
     // The inputs as `type`'s up kernel reads them: q8_1 values [tokens][k], (d, sum) and the
     // integer sum of every 32 values [tokens][k / 32].
@@ -71,6 +73,8 @@ struct MoeDecodeUpArgs {
     int k = 2560, rows = 640;
     const std::int32_t* ids = nullptr; // [slots]: negative entries skipped; null: all expert 0
     int slots = 0, per_token = 10;
+    // Optional half-open range filter [expert_begin, expert_end) when expert_end >= 0.
+    int expert_begin = 0, expert_end = -1;
     const std::uint8_t* const* gate = nullptr;
     const std::uint8_t* const* up   = nullptr;
     std::int64_t row_bytes          = 0;
@@ -121,6 +125,10 @@ struct MoeDecodeDownArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
+    // Row-major down: initialize accumulator from fixed[t][r] (e.g., shared expert) instead of 0.
+    bool init_from_fixed = false;
+    // Write fixed[t][r] = total directly instead of atomicAdd (when this launch owns fixed).
+    bool store_fixed     = false;
 };
 
 } // namespace ninfer::ops::gguf

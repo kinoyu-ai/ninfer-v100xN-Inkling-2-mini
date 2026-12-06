@@ -126,7 +126,11 @@ __global__ void __launch_bounds__(kResolveThreads)
             }
         }
     }
-    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        lookups += __shfl_xor_sync(0xffffffffu, lookups, offset);
+    }
+    if ((threadIdx.x & 31) == 0 && lookups > 0) atomicAdd(&s_lookups, lookups);
     __syncthreads();
 
     // 2. The blocks this call wrote: one the call reads is copied again (into its slot when it

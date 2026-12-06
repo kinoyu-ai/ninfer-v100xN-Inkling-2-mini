@@ -579,6 +579,71 @@ int run_case(const Case& c, std::uint32_t seed) {
                                   << ": a part's workspace scope leaked\n";
                         ++failures;
                     }
+                    // Verify overlapped decode_open_part + decode_part_f32 matches part+combine
+                    // bit for bit (including partial shared_width, multi-pair experts, and side stream).
+                    if (ops::moe_experts_gguf_decode_supported(part_banks, tokens)) {
+                        ops::GgufMoeSide side;
+                        check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking),
+                              "part side stream");
+                        check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming),
+                              "part fork event");
+                        check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming),
+                              "part join event");
+                        DeviceBuffer d_ref_y(std::size_t(kHidden) * tokens * 4),
+                            d_fast_y(std::size_t(kHidden) * tokens * 4);
+                        Tensor t_ref_y(d_ref_y.p, DType::FP32, {kHidden, tokens});
+                        Tensor t_fast_y(d_fast_y.p, DType::FP32, {kHidden, tokens});
+                        const Tensor single_part = parts.back();
+                        ops::moe_experts_gguf_combine(std::span<const Tensor>(&single_part, 1),
+                                                      t_ref_y, nullptr);
+                        {
+                            auto scope       = part_workspace.scope();
+                            const auto state = ops::moe_experts_gguf_decode_open_part(
+                                t_m, true, part_banks, part_workspace, nullptr, side);
+                            ops::moe_experts_gguf_decode_part_f32(
+                                state, t_m, t_ids, t_w, &t_s, part_banks, begin, end,
+                                part_workspace, t_fast_y, nullptr, &side);
+                        }
+                        check(cudaDeviceSynchronize(), "decode_part_f32");
+                        std::vector<float> ref_y(std::size_t(kHidden) * tokens),
+                            fast_y(std::size_t(kHidden) * tokens);
+                        d_ref_y.copy_to_host(ref_y.data(), ref_y.size() * 4);
+                        d_fast_y.copy_to_host(fast_y.data(), fast_y.size() * 4);
+                        if (std::memcmp(ref_y.data(), fast_y.data(), ref_y.size() * 4) != 0) {
+                            std::cerr << "FAIL " << c.name << " T=" << tokens << " part " << p
+                                      << " (shared_width=" << width
+                                      << "): decode_part_f32 differs from part+combine\n";
+                            ++failures;
+                        }
+                        // Also test empty expert range [0, 0) with shared != nullptr and nullptr.
+                        if (p == 0) {
+                            DeviceBuffer d_empty_fixed(std::size_t(kHidden) * tokens * 8);
+                            Tensor t_empty_fixed(d_empty_fixed.p, DType::I64, {kHidden, tokens});
+                            ops::moe_experts_gguf_part(t_m, t_ids, t_w, &t_s, part_banks, 0, 0,
+                                                       part_workspace, t_empty_fixed, nullptr);
+                            ops::moe_experts_gguf_combine(
+                                std::span<const Tensor>(&t_empty_fixed, 1), t_ref_y, nullptr);
+                            {
+                                auto scope       = part_workspace.scope();
+                                const auto state = ops::moe_experts_gguf_decode_open_part(
+                                    t_m, true, part_banks, part_workspace, nullptr, side);
+                                ops::moe_experts_gguf_decode_part_f32(
+                                    state, t_m, t_ids, t_w, &t_s, part_banks, 0, 0,
+                                    part_workspace, t_fast_y, nullptr, &side);
+                            }
+                            check(cudaDeviceSynchronize(), "decode_part_f32 empty range");
+                            d_ref_y.copy_to_host(ref_y.data(), ref_y.size() * 4);
+                            d_fast_y.copy_to_host(fast_y.data(), fast_y.size() * 4);
+                            if (std::memcmp(ref_y.data(), fast_y.data(), ref_y.size() * 4) != 0) {
+                                std::cerr << "FAIL " << c.name << " T=" << tokens
+                                          << ": decode_part_f32 empty range differs\n";
+                                ++failures;
+                            }
+                        }
+                        check(cudaEventDestroy(side.fork), "part fork event");
+                        check(cudaEventDestroy(side.join), "part join event");
+                        check(cudaStreamDestroy(side.stream), "part side stream");
+                    }
                 }
                 ops::moe_experts_gguf_combine(parts, t_y, nullptr);
                 check(cudaDeviceSynchronize(), "parts with shared runs");

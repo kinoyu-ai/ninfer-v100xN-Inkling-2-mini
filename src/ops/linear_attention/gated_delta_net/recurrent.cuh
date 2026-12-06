@@ -13,14 +13,16 @@
 
 namespace ninfer::ops::detail::gated_delta_net {
 
-inline constexpr int kDvPerWarp = 4;
-inline constexpr int kNumWarps  = 4;
-inline constexpr int kBlockDv   = kNumWarps * kDvPerWarp;
-inline constexpr int kQkPerLane = kStateDim / kWarpSize;
+inline constexpr int kDvPerWarp  = 2;
+inline constexpr int kNumWarps   = 4;
+inline constexpr int kBlockDv    = kNumWarps * kDvPerWarp;
+inline constexpr int kStateTiles = kStateDim / kBlockDv;
+inline constexpr int kQkPerLane  = kStateDim / kWarpSize;
 
 static_assert(kStateDim % kWarpSize == 0);
 static_assert(kQkPerLane == 4);
 static_assert(kStateDim % kBlockDv == 0);
+static_assert((kStateTiles & (kStateTiles - 1)) == 0);
 
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const float* base,
                                              std::uint32_t dqk_base) {
@@ -532,7 +534,7 @@ struct FoldAccess {
         const std::int32_t layer_tile  = static_cast<std::int32_t>(blockIdx.z);
         const int lane                 = threadIdx.x;
         const int warp                 = threadIdx.y;
-        const std::int32_t state_tile  = layer_tile & 7;
+        const std::int32_t state_tile  = layer_tile & (kStateTiles - 1);
         const std::uint32_t value_head = static_cast<std::uint32_t>(blockIdx.x);
         const auto group            = static_cast<std::uint32_t>(value_heads() / qk_heads());
         const std::uint32_t qk_head = value_head / group;
@@ -541,7 +543,7 @@ struct FoldAccess {
         return {lane,
                 warp,
                 batch,
-                layer_tile >> 3,
+                layer_tile / kStateTiles,
                 state_tile,
                 value_head,
                 qk_head,
@@ -611,7 +613,7 @@ struct FoldAccess {
     __device__ __forceinline__ void publish_final_conv_history(const RecurrentCoordinates& coord,
                                                                std::int32_t commit) const {
         const std::int32_t tile_block =
-            static_cast<std::int32_t>(coord.value_head) * 8 + coord.state_tile;
+            static_cast<std::int32_t>(coord.value_head) * kStateTiles + coord.state_tile;
         if (tile_block >= conv_channels() / 128) { return; }
 
         const std::int32_t tid     = coord.warp * kWarpSize + coord.lane;
@@ -748,6 +750,8 @@ struct RecordStage {
     __align__(16) __nv_bfloat16 value[kRecordMaxTokens][kBlockDv];
     float g[kRecordMaxTokens];
     float beta[kRecordMaxTokens];
+    float inv_k[kRecordMaxTokens];
+    float inv_q[kRecordMaxTokens];
 };
 
 __device__ __forceinline__ RawQkLane staged_qk_lane(const __nv_bfloat16 (&row)[kStateDim],
@@ -805,11 +809,34 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         cp_wait<0>();
         __syncthreads();
 
+        // Compute per-token L2 inverse norms once across the 4 warps instead of 4x redundantly
+        // inside the serial recurrence loop; bit-identical to normalize_qk_lane<true>.
+        for (std::int32_t t = coord.warp; t < count; t += kNumWarps) {
+            const RawQkLane tk = staged_qk_lane(stage.key[t], coord.dqk_base);
+            float sk = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kQkPerLane; ++i) { sk += tk.value[i] * tk.value[i]; }
+            sk = warp_reduce_sum(sk);
+            if (coord.lane == 0) { stage.inv_k[t] = rsqrtf(sk + kQkL2NormEps); }
+
+            const RawQkLane tq = staged_qk_lane(stage.query[t], coord.dqk_base);
+            float sq = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kQkPerLane; ++i) { sq += tq.value[i] * tq.value[i]; }
+            sq = warp_reduce_sum(sq);
+            if (coord.lane == 0) { stage.inv_q[t] = rsqrtf(sq + kQkL2NormEps); }
+        }
+        __syncthreads();
+
         // run_recurrent_sequence<true, RecordEffects> over the staged inputs, operation for
         // operation.
         RawQkLane key = staged_qk_lane(stage.key[0], coord.dqk_base);
         RecordEffects::observe_key(access, coord, base, key);
-        normalize_qk_lane<true>(key.value, coord.lane);
+        {
+            const float inv = stage.inv_k[0];
+#pragma unroll
+            for (int i = 0; i < kQkPerLane; ++i) { key.value[i] *= inv; }
+        }
         for (std::int32_t token = 0; token < count; ++token) {
             const float g    = stage.g[token];
             const float beta = stage.beta[token];
@@ -826,11 +853,17 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             if (token + 1 < count) {
                 key = staged_qk_lane(stage.key[token + 1], coord.dqk_base);
                 RecordEffects::observe_key(access, coord, base + token + 1, key);
-                normalize_qk_lane<true>(key.value, coord.lane);
+                const float inv = stage.inv_k[token + 1];
+#pragma unroll
+                for (int i = 0; i < kQkPerLane; ++i) { key.value[i] *= inv; }
             }
 
             RawQkLane query = staged_qk_lane(stage.query[token], coord.dqk_base);
-            normalize_qk_lane<true>(query.value, coord.lane);
+            {
+                const float inv = stage.inv_q[token];
+#pragma unroll
+                for (int i = 0; i < kQkPerLane; ++i) { query.value[i] *= inv; }
+            }
             float attn_val = 0.0f;
 #pragma unroll
             for (int r = 0; r < kDvPerWarp; ++r) {

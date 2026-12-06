@@ -164,6 +164,8 @@ struct TextWeights {
     std::vector<std::uint64_t> head_rows;
     std::vector<WeightId> head_shares;
     std::vector<HyperConnectionWeights> rank_final_mixers;
+    // False under tensor parallelism when neither DFlash2 nor DSpine needs the whole head on rank 0.
+    bool has_whole_head = true;
 };
 
 // Tensor parallelism: the runs of every layer one rank holds. A rank holds the value heads of its
@@ -188,6 +190,9 @@ struct TensorShare {
 struct ProposalWeights {
     WeightId head, token_ids;
     std::uint32_t rows = 0;
+    // Tensor parallelism: rank r projects rows [head_rows[r], head_rows[r + 1]) with head_shares[r].
+    std::vector<std::uint64_t> head_rows;
+    std::vector<WeightId> head_shares;
 };
 
 // The MTP block (vLLM Qwen4ExpMultiTokenPredictor): the two input norms and projections, one

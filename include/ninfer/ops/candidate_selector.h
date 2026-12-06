@@ -94,4 +94,23 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
 void candidate_topk(const Tensor& logits, std::int32_t valid_rows, Tensor& candidate_ids,
                     Tensor& candidate_scores, WorkspaceArena& workspace, cudaStream_t stream);
 
+// Shard form of candidate_topk over a vocabulary partition starting at global row `row_offset`.
+// `valid_rows` may lie in [0, logits.ne[0]]; unfilled slots (when valid_rows < 16 or all logits
+// are NaN) store sentinel id INT32_MAX and score -inf so candidate_topk_merge preserves exact
+// tie-breaking across shards. Outputs may reside in peer-accessible device memory.
+void candidate_topk_shard(const Tensor& logits, std::int32_t valid_rows, std::int32_t row_offset,
+                          Tensor& candidate_ids, Tensor& candidate_scores, WorkspaceArena& workspace,
+                          cudaStream_t stream);
+
+// Merges `shards` (2 <= shards <= 32) independent top-16 shard lists per column into exact global
+// top-16 (descending score, lower global id on ties; unfilled INT32_MAX slots become id 0 at
+// -inf). `shard_ids` is contiguous I32 [16, U, shards], `shard_scores` is contiguous FP32
+// [16, U, shards], and outputs are contiguous [16, U] (or [16, K, B] with K * B == U).
+void candidate_topk_merge(const Tensor& shard_ids, const Tensor& shard_scores,
+                          Tensor& candidate_ids, Tensor& candidate_scores, cudaStream_t stream);
+
+// Capture-safe 16-byte-aligned device/peer copy kernel (for small P2P transfers where
+// cudaMemcpyPeerAsync is not graph-capturable).
+void candidate_topk_peer_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t stream);
+
 } // namespace ninfer::ops

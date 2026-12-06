@@ -59,11 +59,15 @@ bool q8_route(RmsEpilogue epilogue, std::int32_t d, bool aligned2) {
 template <RmsEpilogue Epilogue>
 void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tensor& out,
                     std::int32_t d, std::int64_t rows, float eps, bool aligned2,
-                    cudaStream_t stream, const gguf::Q8Sink& q8 = {}) {
+                    cudaStream_t stream, const gguf::Q8Sink& q8 = {},
+                    const std::int32_t* input_columns = nullptr) {
     const bool quantize = q8.qs != nullptr;
     if (quantize && (x.dtype != DType::BF16 || weight.dtype != DType::BF16 ||
                      !q8_route(Epilogue, d, aligned2))) {
         throw std::invalid_argument("rmsnorm: no q8 route for these rows");
+    }
+    if (input_columns != nullptr && (!quantize || d < 64 || d > 256 || d % 64 != 0)) {
+        throw std::invalid_argument("rmsnorm: input_columns requires warp q8 route (D in 64..256)");
     }
     if (x.dtype == DType::FP32) {
         if (weight.dtype == DType::FP32) {
@@ -131,7 +135,8 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                     rmsnorm_warp_bf16x2_kernel<Epilogue, block, true, 256, Q>,
                     reinterpret_cast<const __nv_bfloat162*>(x_bf16),
                     reinterpret_cast<const __nv_bfloat162*>(w_bf16), nullptr,
-                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps, q8));
+                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps, q8,
+                    input_columns));
             };
             if (quantize) {
                 run.template operator()<true>();
@@ -153,6 +158,34 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                                             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                                             reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps);
     } else if (aligned2 && d >= 64 && d <= 256 && d % 64 == 0) {
+        if (rows <= 128) {
+            constexpr int kSmallBlock = 32;
+            const auto small_blocks   = static_cast<unsigned int>(rows);
+            const auto run_small      = [&]<int FixedD, bool Q>() {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(small_blocks), dim3(kSmallBlock), 0, stream},
+                    rmsnorm_warp_bf16x2_kernel<Epilogue, kSmallBlock, true, FixedD, Q>,
+                    reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                    reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                    reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps, q8,
+                    input_columns));
+            };
+            if (d == 128) {
+                if (quantize) {
+                    run_small.template operator()<128, true>();
+                } else {
+                    run_small.template operator()<128, false>();
+                }
+            } else {
+                if (quantize) {
+                    run_small.template operator()<0, true>();
+                } else {
+                    run_small.template operator()<0, false>();
+                }
+            }
+            return;
+        }
         constexpr int kBlock         = 512;
         constexpr int kWarpsPerBlock = kBlock / kWarpSize;
         const auto blocks = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
@@ -163,7 +196,7 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                                             reinterpret_cast<const __nv_bfloat162*>(w_bf16),
                                             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                                             reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows,
-                                            eps, q8));
+                                            eps, q8, input_columns));
         };
         if constexpr (kGateOnGrid) {
             if (blocks > rms_prefetch_blocks()) {
@@ -242,7 +275,8 @@ bool rmsnorm_q8_route(std::int32_t d, bool unit_offset, bool gated) {
 
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                     const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream,
-                    void* vector_input, std::int32_t vector_k, bool transposed) {
+                    void* vector_input, std::int32_t vector_k, bool transposed,
+                    const std::int32_t* input_columns) {
     const std::int32_t d = x.ne[0];
     if (d <= 0) { throw std::invalid_argument("rmsnorm: ne[0] must be positive"); }
     const std::int64_t rows = out.numel() / d;
@@ -276,15 +310,16 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
     }
     if (z != nullptr && sigmoid_gate) {
         launch_rmsnorm<RmsEpilogue::GatedSigmoid>(x, weight, z, out, d, rows, eps, aligned2,
-                                                  stream, q8);
+                                                  stream, q8, input_columns);
     } else if (z != nullptr) {
-        launch_rmsnorm<RmsEpilogue::Gated>(x, weight, z, out, d, rows, eps, aligned2, stream, q8);
+        launch_rmsnorm<RmsEpilogue::Gated>(x, weight, z, out, d, rows, eps, aligned2, stream, q8,
+                                           input_columns);
     } else if (unit_offset) {
         launch_rmsnorm<RmsEpilogue::Offset>(x, weight, nullptr, out, d, rows, eps, aligned2,
-                                            stream, q8);
+                                            stream, q8, input_columns);
     } else {
         launch_rmsnorm<RmsEpilogue::Plain>(x, weight, nullptr, out, d, rows, eps, aligned2, stream,
-                                           q8);
+                                           q8, input_columns);
     }
     CUDA_CHECK(cudaGetLastError());
 }

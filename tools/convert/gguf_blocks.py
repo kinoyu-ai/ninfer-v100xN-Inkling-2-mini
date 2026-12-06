@@ -427,12 +427,34 @@ def dequantize_ptq1_0(blocks: np.ndarray) -> np.ndarray:
     return values.reshape(rows, -1)
 
 
+def dequantize_q5_1(blocks: np.ndarray) -> np.ndarray:
+    """ggml Q5_1 rows: 32 values per 24-byte block, binary16 d, binary16 m, 4-byte uint32 qh
+    (bit j is the 5th bit of value j) and 16 nibble bytes qs (low nibble for j < 16, high nibble
+    for j >= 16); value j is d * q[j] + m in FP32."""
+
+    rows = blocks.shape[0]
+    b = np.ascontiguousarray(blocks).reshape(rows, -1, 24)
+    d = b[..., :2].copy().view("<f2").astype(np.float32)
+    m = b[..., 2:4].copy().view("<f2").astype(np.float32)
+    qh = b[..., 4:8].copy().view("<u4")[..., 0]
+    qs = b[..., 8:]
+    lo = (qs & 15).astype(np.uint32)
+    hi = (qs >> 4).astype(np.uint32)
+    bits = np.arange(16, dtype=np.uint32)
+    xh0 = ((qh[..., None] >> bits) & 1) << 4
+    xh1 = ((qh[..., None] >> (bits + 16)) & 1) << 4
+    codes = np.concatenate([lo | xh0, hi | xh1], axis=-1).astype(np.float32)
+    return (codes * d + m).reshape(rows, -1)
+
+
 GGML_Q4_0 = 2
+GGML_Q5_1 = 7
 GGML_MXFP4 = 39
 GGML_NVFP4 = 40
 _LOCAL_DECODERS = {GGML_Q2_0: dequantize_q2_0, GGML_Q4_0: dequantize_q4_0,
-                   GGML_Q8_0: dequantize_q8_0, GGML_MXFP4: dequantize_mxfp4,
-                   GGML_NVFP4: dequantize_nvfp4, TYPE_PTQ1_0: dequantize_ptq1_0}
+                   GGML_Q5_1: dequantize_q5_1, GGML_Q8_0: dequantize_q8_0,
+                   GGML_MXFP4: dequantize_mxfp4, GGML_NVFP4: dequantize_nvfp4,
+                   TYPE_PTQ1_0: dequantize_ptq1_0}
 
 
 def dequantize_blocks(type_id: int, blocks: np.ndarray) -> torch.Tensor:

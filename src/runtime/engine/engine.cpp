@@ -281,7 +281,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
                      text.value("hidden_size", std::int64_t{0}) == 2048;
     const bool device_drafts =
-        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+        options.max_concurrency == 1 &&
+        (latent || (a3b && (options.devices.size() <= 1 || options.tensor_parallel)));
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;

@@ -66,12 +66,15 @@ enum class QType : std::uint16_t {
     // OCP MXFP8 (RowSplit): E4M3FN codes (one byte per element) with one E8M0 exponent scale byte
     // per 32 columns.
     MXFP8 = 35,
+    // ggml's Q5_1 blocks (GgufBlocks) of 32 values: binary16 d, binary16 m, 4 bytes of 5th bits
+    // (qh) and 16 bytes of nibbles (qs), 24 bytes per block; value j is d * code_j + m.
+    GGUF_Q5_1 = 36,
 };
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0;
+           format == QType::GGUF_PTQ1_0 || format == QType::GGUF_Q5_1;
 }
 
 struct GgufBlockShape {
@@ -101,6 +104,8 @@ struct GgufBlockShape {
         return {32, 18};
     case QType::GGUF_Q5_0:
         return {32, 22};
+    case QType::GGUF_Q5_1:
+        return {32, 24};
     case QType::GGUF_Q2_0:
         return {64, 18};
     case QType::GGUF_MXFP4: return {32, 17};

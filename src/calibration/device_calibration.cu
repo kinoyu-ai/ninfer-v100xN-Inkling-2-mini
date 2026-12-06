@@ -530,6 +530,7 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
     constexpr std::int32_t max_tokens = 8;
     const std::vector<std::int32_t> widths = {1, 2, 3, 4, 5, 6, 7, 8};
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+                               std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")}}) {
         const std::string key = "gguf_vector/" + format.second;
         if (!options.only.empty() && key.rfind(options.only, 0) != 0) { continue; }
@@ -581,8 +582,9 @@ void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
             widths,
             [&](std::int32_t tokens, cudaStream_t stream) {
                 ops::gguf::vector_swiglu(
-                    format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
-                                                      : ops::gguf::GgmlType::Q6_K,
+                    format.first == QType::GGUF_Q4_K   ? ops::gguf::GgmlType::Q4_K
+                    : format.first == QType::GGUF_Q5_K ? ops::gguf::GgmlType::Q5_K
+                                                       : ops::gguf::GgmlType::Q6_K,
                     gate_up.weight.qdata, row_bytes, 17408, 5120,
                     fused_activations[static_cast<std::size_t>(tokens - 1)].p, tokens,
                     static_cast<__nv_bfloat16*>(fused_output.p), 17408, stream);
@@ -876,6 +878,7 @@ void calibrate_gguf_moe_vector(ops::DeviceRouteProfile& profile, Timer& timer,
     const std::array<std::int32_t, pairs> ids = {2, 0, 1, 2, 1, 0, 2, 1,
                                                  0, 2, 1, 0, 2, 1, 0, 2};
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+                               std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")}}) {
         const std::string key = "gguf_moe_vector/" + format.second;
         if (!options.only.empty() && key.rfind(options.only, 0) != 0) { continue; }
@@ -940,8 +943,9 @@ void calibrate_gguf_moe_vector(ops::DeviceRouteProfile& profile, Timer& timer,
             chunks,
             [&](std::int32_t chunk, cudaStream_t stream) {
                 ops::gguf::moe_vector_product(
-                    format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
-                                                      : ops::gguf::GgmlType::Q6_K,
+                    format.first == QType::GGUF_Q4_K   ? ops::gguf::GgmlType::Q4_K
+                    : format.first == QType::GGUF_Q5_K ? ops::gguf::GgmlType::Q5_K
+                                                       : ops::gguf::GgmlType::Q6_K,
                     table, routing, experts, per_token, per_token, activation.p, columns, result,
                     chunk, stream);
             },
@@ -955,8 +959,9 @@ void calibrate_gguf_moe_vector(ops::DeviceRouteProfile& profile, Timer& timer,
             chunks,
             [&](std::int32_t chunk, cudaStream_t stream) {
                 ops::gguf::moe_vector_swiglu(
-                    format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
-                                                      : ops::gguf::GgmlType::Q6_K,
+                    format.first == QType::GGUF_Q4_K   ? ops::gguf::GgmlType::Q4_K
+                    : format.first == QType::GGUF_Q5_K ? ops::gguf::GgmlType::Q5_K
+                                                       : ops::gguf::GgmlType::Q6_K,
                     gate_table, up_table, routing, experts, per_token, activation.p, columns,
                     static_cast<__nv_bfloat16*>(fused_output.p), chunk, stream);
             },
@@ -983,6 +988,7 @@ void calibrate_gguf_moe_up(ops::DeviceRouteProfile& profile, Timer& timer,
     const std::vector<std::int32_t> chunks = {1, 2, 4};
     const std::array<std::int32_t, slots> ids = {2, 0, 1, 2, 1, 0, 2, 1};
     for (const auto& format : {std::pair{QType::GGUF_Q4_K, std::string("q4_k")},
+                               std::pair{QType::GGUF_Q5_K, std::string("q5_k")},
                                std::pair{QType::GGUF_Q6_K, std::string("q6_k")}}) {
         const std::string key = "gguf_moe_up/" + format.second;
         if (!options.only.empty() && key.rfind(options.only, 0) != 0) { continue; }
@@ -1028,8 +1034,9 @@ void calibrate_gguf_moe_up(ops::DeviceRouteProfile& profile, Timer& timer,
             chunks,
             [&](std::int32_t chunk, cudaStream_t stream) {
                 ops::gguf::moe_decode_up(
-                    format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
-                                                      : ops::gguf::GgmlType::Q6_K,
+                    format.first == QType::GGUF_Q4_K   ? ops::gguf::GgmlType::Q4_K
+                    : format.first == QType::GGUF_Q5_K ? ops::gguf::GgmlType::Q5_K
+                                                       : ops::gguf::GgmlType::Q6_K,
                     args, chunk, stream);
             },
             [&](std::int32_t) {

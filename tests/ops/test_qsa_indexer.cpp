@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <iostream>
 #include <numeric>
 #include <set>
@@ -357,6 +358,106 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     return failures;
 }
 
+int fp16_pooled_case(int tokens, int capacity, int first) {
+    Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
+                 std::vector<float>(kDim), std::vector<float>(kDim)};
+    fill_uniform(seq.projection, 9500u + static_cast<std::uint32_t>(tokens * 17 + capacity), -2.0f, 2.0f);
+    fill_uniform(seq.query_norm, 9501u, -0.5f, 0.5f);
+    fill_uniform(seq.key_norm, 9502u, -0.5f, 0.5f);
+    round_to_bf16(seq.projection);
+    round_to_bf16(seq.query_norm);
+    round_to_bf16(seq.key_norm);
+    std::vector<float> flat_f32(std::size_t(capacity) * kDim);
+    fill_uniform(flat_f32, 9503u + static_cast<std::uint32_t>(capacity), -2.0f, 2.0f);
+    std::vector<__half> flat_f16(flat_f32.size());
+    std::vector<std::vector<double>> pooled(capacity, std::vector<double>(kDim));
+    for (int b = 0; b < capacity; ++b) {
+        for (int d = 0; d < kDim; ++d) {
+            const __half h = __float2half_rn(flat_f32[std::size_t(b) * kDim + d]);
+            flat_f16[std::size_t(b) * kDim + d] = h;
+            pooled[b][d] = static_cast<double>(__half2float(h));
+        }
+    }
+    GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2),
+        d_pooled(flat_f16.size() * 2), d_first(4),
+        d_selected(std::size_t(tokens) * kTop * 4), d_counts(std::size_t(tokens) * 4);
+    const auto bits = encode_bf16(seq.projection);
+    const auto qn   = encode_bf16(seq.query_norm);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    d_qn.copy_from_host(qn.data(), d_qn.bytes());
+    d_pooled.copy_from_host(flat_f16.data(), d_pooled.bytes());
+    d_first.copy_from_host(&first, 4);
+    Tensor t_projection(d_projection.data(), DType::BF16, {kProjection, tokens});
+    Tensor t_qn(d_qn.data(), DType::BF16, {kDim});
+    Tensor t_pooled(d_pooled.data(), DType::FP16, {kDim, capacity});
+    Tensor t_first(d_first.data(), DType::I32, {1});
+    Tensor t_selected(d_selected.data(), DType::I32, {kTop, tokens});
+    Tensor t_counts(d_counts.data(), DType::I32, {tokens});
+    const ops::QsaIndexerWeights weights{&t_qn, &t_qn, true};
+    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, capacity));
+    ops::qsa_indexer_select(t_projection, t_first, weights, kEps, {}, t_pooled, workspace,
+                            t_selected, t_counts, nullptr);
+    cuda_synchronize();
+    const auto selected = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+    const auto counts   = from_device<int>(d_counts.data(), tokens);
+    int failures        = 0;
+    const Yarn yarn{};
+    // With FP16 queries on Volta WMMA, allow a 3e-3 relative tie band for FP16 query rounding.
+    for (int t = 0; t < tokens; ++t) {
+        const int blocks = std::min((first + t + 1) / 4, capacity);
+        if (counts[t] != std::min(blocks, kTop)) {
+            std::cerr << "fp16 pooled count mismatch at t=" << t << "\n";
+            ++failures;
+            continue;
+        }
+        if (blocks <= kTop) continue;
+        std::vector<std::vector<double>> q(kHeads);
+        for (int h = 0; h < kHeads; ++h) {
+            std::vector<double> raw(kDim);
+            for (int d = 0; d < kDim; ++d) {
+                raw[d] = seq.projection[std::size_t(t) * kProjection + h * kDim + d];
+            }
+            q[h] = norm_rope(raw, seq.query_norm, first + t, yarn, true);
+        }
+        std::vector<double> score(blocks);
+        for (int b = 0; b < blocks; ++b) {
+            double s = 0;
+            for (int h = 0; h < kHeads; ++h) {
+                double dot = 0;
+                for (int d = 0; d < kDim; ++d) dot += q[h][d] * pooled[b][d];
+                s += std::max(dot, 0.0);
+            }
+            score[b] = s;
+        }
+        std::vector<double> sorted(score);
+        std::sort(sorted.begin(), sorted.end(), std::greater<>());
+        const double edge = sorted[kTop - 1];
+        const int* got    = selected.data() + std::size_t(t) * kTop;
+        std::vector<int> actual(got, got + counts[t]);
+        if (!std::is_sorted(actual.begin(), actual.end()) ||
+            std::adjacent_find(actual.begin(), actual.end()) != actual.end()) {
+            std::cerr << "fp16 pooled not sorted at t=" << t << "\n";
+            ++failures;
+            continue;
+        }
+        std::set<int> a(actual.begin(), actual.end());
+        for (int b = 0; b < blocks; ++b) {
+            const bool expected_in = score[b] > edge + 3e-3 * std::abs(edge);
+            const bool expected_out = score[b] < edge - 3e-3 * std::abs(edge);
+            if ((expected_in && !a.count(b)) || (expected_out && a.count(b))) {
+                std::cerr << "fp16 pooled mismatch t=" << t << " b=" << b << " score=" << score[b]
+                          << " edge=" << edge << " selected=" << a.count(b) << "\n";
+                ++failures;
+                break;
+            }
+        }
+    }
+    for (auto* buffer : {&d_projection, &d_qn, &d_pooled, &d_first, &d_selected, &d_counts}) {
+        failures += buffer->verify_guards("qsa fp16 pooled");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -399,6 +500,11 @@ int main() {
     failures += selection_case(129, 32768, 130970, false, yarn);
     failures += selection_case(5, 147500, 589000, false, yarn);
     failures += selection_case(128, 147500, 589000, false, yarn);
+    // FP16 pooled keys: scalar decode, split select, Volta WMMA, and >64 sliced prompt chunks.
+    failures += fp16_pooled_case(1, 700, 2050);
+    failures += fp16_pooled_case(5, 8192, 32700);
+    failures += fp16_pooled_case(16, 700, 2050);
+    failures += fp16_pooled_case(129, 2048, 8000);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " qsa_indexer\n";
     return failures == 0 ? 0 : 1;
 }

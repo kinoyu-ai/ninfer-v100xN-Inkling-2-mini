@@ -803,6 +803,15 @@ void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
 void NgramTableReader::load_resident() {
     resident_ = std::make_unique<Memory>(layout_.rows * layout_.row_bytes);
     load(0, layout_.rows, resident_->data());
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+    // Drop the duplicate OS page-cache copy of the segment files we just copied into anonymous
+    // RAM, preventing page-cache pressure from swapping out resident_ on 48-64 GiB hosts.
+    for (const auto& f : files_) {
+        if (f && f->descriptor >= 0 && f->io != NgramIo::Direct) {
+            (void)::posix_fadvise(f->descriptor, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+#endif
     if (options_.lock) { resident_->lock(); }
     resident_rows_ = layout_.rows;
 }

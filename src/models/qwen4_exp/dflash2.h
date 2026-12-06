@@ -45,6 +45,12 @@ struct DFlash2Operands {
 using DFlash2Head =
     std::function<void(const Tensor& hidden, Tensor& logits, WorkspaceArena&, cudaStream_t)>;
 
+// Direct top-16 candidate head over `hidden` (BF16 [H, U]) into `candidates` (I32 [16, K, B])
+// and `scores` (FP32 [16, K, B]), used when the output head is sharded across tensor-parallel
+// ranks so every rank projects its vocabulary share and merges top-16 candidates in parallel.
+using DFlash2HeadTopk = std::function<void(const Tensor& hidden, Tensor& candidates, Tensor& scores,
+                                           WorkspaceArena&, cudaStream_t)>;
+
 // Committed target features into the ring: row b's first counts[b] columns (positions[i, b], a
 // sequential run) are stored in lane lanes[b]; its other columns are inert.
 struct DFlash2ContextCall {
@@ -79,7 +85,7 @@ public:
     DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& config, std::uint32_t hidden,
                    std::uint32_t vocab, std::int32_t domain,
                    std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
-                   DFlash2Head head);
+                   DFlash2Head head, DFlash2HeadTopk head_topk = {});
 
     void materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
                      cudaStream_t stream) const;
@@ -107,6 +113,7 @@ private:
     std::vector<CyclicKVCacheLayerView> ring_;
     std::uint32_t max_context_ = 0;
     DFlash2Head head_;
+    DFlash2HeadTopk head_topk_;
 };
 
 } // namespace ninfer::models::qwen4_exp

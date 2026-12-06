@@ -46,8 +46,9 @@ struct VecStore {
 
 struct VecArgs {
     const std::uint8_t* weight;
+    const std::uint8_t* up_weight = nullptr; // optional separate up matrix for Fused SwiGLU
     std::int64_t row_bytes;
-    int rows; // output rows; a fused [gate; up] parent holds 2 * rows
+    int rows; // output rows; a fused [gate; up] parent holds 2 * rows unless up_weight != nullptr
     int k;
     const std::int8_t* qs; // [columns][k]
     const half2* ds;       // [columns][k / 32]
@@ -107,7 +108,7 @@ void slice_dequantize(const void* weight, std::int64_t row_bytes, int k, const s
 // Products of one block type, K, row size and column count that one launch of the vector kernel
 // takes, each with its own weight rows, activation and store (a layer's products of one input).
 // The launch sets `first`: product j's blocks are [first[j], first[j + 1]).
-inline constexpr int kMaxVecJobs = 4;
+inline constexpr int kMaxVecJobs = 5;
 struct VecJobs {
     VecArgs job[kMaxVecJobs];
     int count;

@@ -108,6 +108,8 @@ GGUF_IQ1_M = GgufFormat("gguf_iq1_m", 29, 256, 56)
 GGUF_Q8_0 = GgufFormat("gguf_q8_0", 8, 32, 34)
 GGUF_Q4_0 = GgufFormat("gguf_q4_0", 2, 32, 18)
 GGUF_Q5_0 = GgufFormat("gguf_q5_0", 6, 32, 22)
+# 32 values per 24-byte block: binary16 d, binary16 m, 4 bytes of 5th bits (qh), 16 bytes of nibbles (qs).
+GGUF_Q5_1 = GgufFormat("gguf_q5_1", 7, 32, 24)
 # Two-bit codes over {-1, 0, 1, 2} * d, 64 per block with one binary16 d (GSQ-RCO's Q2_0).
 GGUF_Q2_0 = GgufFormat("gguf_q2_0", 42, 64, 18)
 # An E8M0 exponent byte and 32 E2M1 codes (OCP MXFP4), 16 bytes of nibbles.
@@ -165,6 +167,7 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_Q8_0,
             GGUF_Q4_0,
             GGUF_Q5_0,
+            GGUF_Q5_1,
             GGUF_Q2_0,
             GGUF_MXFP4,
             GGUF_NVFP4,

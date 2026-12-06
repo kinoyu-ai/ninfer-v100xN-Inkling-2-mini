@@ -50,7 +50,7 @@ void run() {
         for (auto& value : weights) { value = std::uint8_t(random()); }
         const std::uint16_t scale = 0x3800;
         for (int b = 0; b < 16; ++b) {
-            if constexpr (Type == GGML_TYPE_Q4_K) {
+            if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
                 std::memcpy(weights.data() + b * D::kBlockBytes, &scale, 2);
                 std::memcpy(weights.data() + b * D::kBlockBytes + 2, &scale, 2);
             } else {
@@ -79,7 +79,7 @@ void product_case(int k) {
     for (auto& value : weights) { value = std::uint8_t(random()); }
     const std::uint16_t scale = 0x1800;
     for (std::size_t b = 0; b < weights.size(); b += D::kBlockBytes) {
-        if constexpr (Type == GGML_TYPE_Q4_K) {
+        if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
             std::memcpy(weights.data() + b, &scale, 2);
             std::memcpy(weights.data() + b + 2, &scale, 2);
         } else {
@@ -101,7 +101,7 @@ void product_case(int k) {
     checked(cudaMemcpy(weight_device, weights.data(), weights.size(), cudaMemcpyHostToDevice));
     checked(cudaMemcpy(qs_device, qs.data(), qs.size(), cudaMemcpyHostToDevice));
     checked(cudaMemcpy(ds_device, ds.data(), ds.size() * sizeof(half2), cudaMemcpyHostToDevice));
-    VecArgs args{weight_device, row_bytes, rows, k, qs_device, ds_device, {}};
+    VecArgs args{weight_device, nullptr, row_bytes, rows, k, qs_device, ds_device, {}};
     args.out.f32 = out;
     args.out.column_stride = stride;
     for (const auto epilogue : {ninfer::ops::gguf::Epilogue::Store,
@@ -118,8 +118,9 @@ void product_case(int k) {
         if (std::memcmp(scalar.data(), cooperative.data(), scalar.size() * sizeof(float)) != 0) {
             throw std::runtime_error("cooperative dense product mismatch");
         }
-        constexpr const char* key = Type == GGML_TYPE_Q4_K ? "gguf_vector/q4_k"
-                                                           : "gguf_vector/q6_k";
+        constexpr const char* key = Type == GGML_TYPE_Q4_K   ? "gguf_vector/q4_k"
+                                    : Type == GGML_TYPE_Q5_K ? "gguf_vector/q5_k"
+                                                             : "gguf_vector/q6_k";
         for (const char* schedule : {"scalar", "cooperative"}) {
             const ninfer::ops::DeviceRouteForce force(key, schedule);
             checked(cudaMemcpy(out, initial.data(), initial.size() * sizeof(float),
@@ -184,16 +185,14 @@ void moe_product_case(int k) {
     for (auto& value : weights) { value = std::uint8_t(random()); }
     for (auto& value : second_weights) { value = std::uint8_t(random()); }
     for (std::size_t b = 0; b < weights.size(); b += D::kBlockBytes) {
-        if constexpr (Type == GGML_TYPE_Q4_K) {
+        if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
             std::memcpy(weights.data() + b, &scale, 2);
             std::memcpy(weights.data() + b + 2, &scale, 2);
+            std::memcpy(second_weights.data() + b, &scale, 2);
+            std::memcpy(second_weights.data() + b + 2, &scale, 2);
         } else {
             std::memcpy(weights.data() + b + 208, &scale, 2);
             std::memcpy(second_weights.data() + b + 208, &scale, 2);
-        }
-        if constexpr (Type == GGML_TYPE_Q4_K) {
-            std::memcpy(second_weights.data() + b, &scale, 2);
-            std::memcpy(second_weights.data() + b + 2, &scale, 2);
         }
     }
     std::vector<std::int8_t> qs(k * pairs);
@@ -264,8 +263,9 @@ void moe_product_case(int k) {
     const int groups = (rows + per_block - 1) / per_block;
     ninfer::ops::DeviceRouteProfile profile;
     profile.hardware_class = "test";
-    constexpr const char* route_key =
-        Type == GGML_TYPE_Q4_K ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k";
+    constexpr const char* route_key = Type == GGML_TYPE_Q4_K   ? "gguf_moe_vector/q4_k"
+                                      : Type == GGML_TYPE_Q5_K ? "gguf_moe_vector/q5_k"
+                                                               : "gguf_moe_vector/q6_k";
     profile.routes[route_key] = {{T, "scalar"}};
     ninfer::ops::install_device_route_profile(
         std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
@@ -355,9 +355,15 @@ void route_dispatch() {
     using ninfer::ops::DeviceRouteProfile;
     using ninfer::ops::install_device_route_profile;
     using Family = vec::VectorFamily;
-    constexpr const char* dense_key = Type == GGML_TYPE_Q4_K ? "gguf_vector/q4_k" : "gguf_vector/q6_k";
-    constexpr const char* moe_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k";
-    constexpr const char* up_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k";
+    constexpr const char* dense_key = Type == GGML_TYPE_Q4_K   ? "gguf_vector/q4_k"
+                                      : Type == GGML_TYPE_Q5_K ? "gguf_vector/q5_k"
+                                                               : "gguf_vector/q6_k";
+    constexpr const char* moe_key   = Type == GGML_TYPE_Q4_K   ? "gguf_moe_vector/q4_k"
+                                      : Type == GGML_TYPE_Q5_K ? "gguf_moe_vector/q5_k"
+                                                               : "gguf_moe_vector/q6_k";
+    constexpr const char* up_key    = Type == GGML_TYPE_Q4_K   ? "gguf_moe_up/q4_k"
+                                      : Type == GGML_TYPE_Q5_K ? "gguf_moe_up/q5_k"
+                                                               : "gguf_moe_up/q6_k";
     DeviceRouteProfile profile;
     profile.hardware_class = "test";
     for (int width = 1; width <= 8; ++width) {
@@ -424,7 +430,7 @@ void route_dispatch() {
         vec::cooperative_loads<Type, Family::MoeUp>(8)) {
         throw std::runtime_error("cooperative route enabled without a profile");
     }
-    if (vec::cooperative_loads<GGML_TYPE_Q5_K>(1)) {
+    if (vec::cooperative_loads<GGML_TYPE_Q3_K>(1)) {
         throw std::runtime_error("an unsupported vector type selected cooperative decoding");
     }
 }
@@ -440,7 +446,7 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
     for (auto& value : gate) { value = std::uint8_t(random()); }
     for (auto& value : up) { value = std::uint8_t(random()); }
     for (std::size_t b = 0; b < gate.size(); b += D::kBlockBytes) {
-        if constexpr (Type == GGML_TYPE_Q4_K) {
+        if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
             std::memcpy(gate.data() + b, &scale, 2);
             std::memcpy(gate.data() + b + 2, &scale, 2);
             std::memcpy(up.data() + b, &scale, 2);
@@ -481,6 +487,9 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
     checked(cudaMemcpy(up_table_device, &up_device, sizeof(up_device), cudaMemcpyHostToDevice));
     checked(cudaMemcpy(input_device, input.data(), input.size() * sizeof(__nv_bfloat16),
                        cudaMemcpyHostToDevice));
+    constexpr auto ggml_enum = Type == GGML_TYPE_Q4_K   ? ninfer::ops::gguf::GgmlType::Q4_K
+                               : Type == GGML_TYPE_Q5_K ? ninfer::ops::gguf::GgmlType::Q5_K
+                                                        : ninfer::ops::gguf::GgmlType::Q6_K;
     if (prepared) {
         const std::int32_t ids[] = {0, 0};
         checked(cudaMemcpy(ids_device, ids, sizeof(ids), cudaMemcpyHostToDevice));
@@ -495,10 +504,7 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
         prep.qs = qs_device;
         prep.ds = ds_device;
         prep.qsum = qsum_device;
-        ninfer::ops::gguf::moe_decode_prep(
-            Type == GGML_TYPE_Q4_K ? ninfer::ops::gguf::GgmlType::Q4_K
-                                   : ninfer::ops::gguf::GgmlType::Q6_K,
-            prep, nullptr);
+        ninfer::ops::gguf::moe_decode_prep(ggml_enum, prep, nullptr);
     }
     ninfer::ops::gguf::MoeDecodeUpArgs args{};
     args.m = input_device;
@@ -518,19 +524,17 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
     }
     ninfer::ops::DeviceRouteProfile profile;
     profile.hardware_class = "test";
-    constexpr const char* key = Type == GGML_TYPE_Q4_K ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k";
+    constexpr const char* key = Type == GGML_TYPE_Q4_K   ? "gguf_moe_up/q4_k"
+                                : Type == GGML_TYPE_Q5_K ? "gguf_moe_up/q5_k"
+                                                         : "gguf_moe_up/q6_k";
     profile.routes[key] = {{chunk, "scalar"}};
     ninfer::ops::install_device_route_profile(std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
-    ninfer::ops::gguf::moe_decode_up(Type == GGML_TYPE_Q4_K ? ninfer::ops::gguf::GgmlType::Q4_K
-                                                            : ninfer::ops::gguf::GgmlType::Q6_K,
-                                    args, chunk, nullptr);
+    ninfer::ops::gguf::moe_decode_up(ggml_enum, args, chunk, nullptr);
     checked(cudaMemcpy(scalar.data(), output_device, scalar.size() * sizeof(__nv_bfloat16),
                        cudaMemcpyDeviceToHost));
     profile.routes[key] = {{chunk, "cooperative"}};
     ninfer::ops::install_device_route_profile(std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
-    ninfer::ops::gguf::moe_decode_up(Type == GGML_TYPE_Q4_K ? ninfer::ops::gguf::GgmlType::Q4_K
-                                                            : ninfer::ops::gguf::GgmlType::Q6_K,
-                                    args, chunk, nullptr);
+    ninfer::ops::gguf::moe_decode_up(ggml_enum, args, chunk, nullptr);
     checked(cudaMemcpy(cooperative.data(), output_device, cooperative.size() * sizeof(__nv_bfloat16),
                        cudaMemcpyDeviceToHost));
     ninfer::ops::install_device_route_profile(nullptr);
@@ -570,16 +574,21 @@ int main() {
     }
     try {
         run<GGML_TYPE_Q4_K>();
+        run<GGML_TYPE_Q5_K>();
         run<GGML_TYPE_Q6_K>();
         products<GGML_TYPE_Q4_K>();
+        products<GGML_TYPE_Q5_K>();
         products<GGML_TYPE_Q6_K>();
         moe_products<GGML_TYPE_Q4_K>();
+        moe_products<GGML_TYPE_Q5_K>();
         moe_products<GGML_TYPE_Q6_K>();
         route_dispatch<GGML_TYPE_Q4_K>();
+        route_dispatch<GGML_TYPE_Q5_K>();
         route_dispatch<GGML_TYPE_Q6_K>();
         moe_decode_up_route<GGML_TYPE_Q4_K>();
+        moe_decode_up_route<GGML_TYPE_Q5_K>();
         moe_decode_up_route<GGML_TYPE_Q6_K>();
-        std::cout << "OK cooperative Q4_K/Q6_K, full and partial warps\n";
+        std::cout << "OK cooperative Q4_K/Q5_K/Q6_K, full and partial warps\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

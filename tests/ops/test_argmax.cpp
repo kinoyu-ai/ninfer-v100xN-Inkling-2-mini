@@ -1,4 +1,5 @@
 #include "ninfer/ops/argmax.h"
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include <algorithm>
 #include "ops/op_tester.h"
@@ -258,6 +259,106 @@ int main() {
     for (const auto rows : {2, 3, 511, 512, 513, 248320}) {
         for (const auto tokens : {1, 8, 17}) {
             failures += run_top2(rows, rows == 248320 ? 248077 : rows, tokens);
+        }
+    }
+    // Direct-P2P 16-byte TP2 argmax across two vocabulary shards (or loopback on 1 GPU).
+    {
+        int dev_count = 0, p01 = 0, p10 = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&dev_count));
+        bool two_gpu = false;
+        if (dev_count >= 2) {
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&p01, 0, 1));
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&p10, 1, 0));
+            two_gpu = (p01 != 0 && p10 != 0);
+        }
+        if (two_gpu) {
+            CUDA_CHECK(cudaSetDevice(0));
+            const cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) { CUDA_CHECK(e0); }
+            CUDA_CHECK(cudaSetDevice(1));
+            const cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) { CUDA_CHECK(e1); }
+            CUDA_CHECK(cudaSetDevice(0));
+            const std::size_t pkt_bytes = ops::argmax_tp2_packet_bytes();
+            void *pkt0 = nullptr, *pkt1 = nullptr;
+            cudaStream_t s0 = nullptr, s1 = nullptr;
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaMalloc(&pkt0, pkt_bytes));
+            CUDA_CHECK(cudaStreamCreate(&s0));
+            ops::argmax_tp2_packet_init(pkt0, s0);
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaMalloc(&pkt1, pkt_bytes));
+            CUDA_CHECK(cudaStreamCreate(&s1));
+            ops::argmax_tp2_packet_init(pkt1, s1);
+            CUDA_CHECK(cudaStreamSynchronize(s1));
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamSynchronize(s0));
+
+            constexpr int kRows0 = 124160, kRows1 = 124160, kValid = 248077;
+            constexpr int kValid1 = kValid - kRows0;
+            for (const int tokens : {1, 3, 8}) {
+                std::vector<std::uint16_t> l0(std::size_t(kRows0) * tokens, f32_to_bf16(-2.0f));
+                std::vector<std::uint16_t> l1(std::size_t(kRows1) * tokens, f32_to_bf16(-2.0f));
+                std::vector<std::int32_t> expected(tokens);
+                for (int t = 0; t < tokens; ++t) {
+                    const std::size_t b0 = std::size_t(t) * kRows0;
+                    const std::size_t b1 = std::size_t(t) * kRows1;
+                    if (t % 3 == 0) {
+                        // Rank 0 wins (tie with Rank 1 -> lower global id wins).
+                        l0[b0 + 777 + t] = f32_to_bf16(9.5f);
+                        l1[b1 + 12 + t]  = f32_to_bf16(9.5f);
+                        expected[t]      = 777 + t;
+                    } else if (t % 3 == 1) {
+                        // Rank 1 wins cleanly.
+                        l0[b0 + 10]        = f32_to_bf16(3.0f);
+                        l1[b1 + 50000 + t] = f32_to_bf16(12.25f);
+                        // Poison invalid tail beyond kValid1 to verify clipping!
+                        l1[b1 + kValid1 + 1] = f32_to_bf16(999.0f);
+                        expected[t]          = kRows0 + 50000 + t;
+                    } else {
+                        // Non-finite NaN column -> flagged as -1.
+                        std::fill(l0.begin() + std::ptrdiff_t(b0),
+                                  l0.begin() + std::ptrdiff_t(b0 + kRows0), 0x7FC0u);
+                        std::fill(l1.begin() + std::ptrdiff_t(b1),
+                                  l1.begin() + std::ptrdiff_t(b1 + kRows1), 0x7FC0u);
+                        expected[t] = -1;
+                    }
+                }
+                CUDA_CHECK(cudaSetDevice(0));
+                DeviceBuffer d_l0(l0.size() * 2), d_s0(tokens * 4), d_o0(tokens * 4);
+                d_l0.copy_from_host(l0.data(), d_l0.bytes);
+                CUDA_CHECK(cudaSetDevice(1));
+                DeviceBuffer d_l1(l1.size() * 2), d_s1(tokens * 4), d_o1(tokens * 4);
+                d_l1.copy_from_host(l1.data(), d_l1.bytes);
+
+                Tensor tl1(d_l1.p, DType::BF16, {kRows1, tokens});
+                Tensor ts1(d_s1.p, DType::I32, {tokens});
+                Tensor to1(d_o1.p, DType::I32, {tokens});
+                ops::argmax_tp2_packet(tl1, ts1, to1, kValid1, kRows0, 1, {pkt1, pkt0}, s1, true);
+                CUDA_CHECK(cudaSetDevice(0));
+                Tensor tl0(d_l0.p, DType::BF16, {kRows0, tokens});
+                Tensor ts0(d_s0.p, DType::I32, {tokens});
+                Tensor to0(d_o0.p, DType::I32, {tokens});
+                ops::argmax_tp2_packet(tl0, ts0, to0, kRows0, 0, 0, {pkt0, pkt1}, s0, true);
+
+                CUDA_CHECK(cudaStreamSynchronize(s0));
+                CUDA_CHECK(cudaSetDevice(1));
+                CUDA_CHECK(cudaStreamSynchronize(s1));
+                const auto got1 = from_device<std::int32_t>(d_o1.p, tokens);
+                CUDA_CHECK(cudaSetDevice(0));
+                const auto got0 = from_device<std::int32_t>(d_o0.p, tokens);
+                failures += verify_exact(("tp2_argmax r0 T=" + std::to_string(tokens)).c_str(), got0,
+                                         expected);
+                failures += verify_exact(("tp2_argmax r1 T=" + std::to_string(tokens)).c_str(), got1,
+                                         expected);
+            }
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaStreamDestroy(s0));
+            CUDA_CHECK(cudaFree(pkt0));
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaStreamDestroy(s1));
+            CUDA_CHECK(cudaFree(pkt1));
+            CUDA_CHECK(cudaSetDevice(0));
         }
     }
     std::cout << (failures ? "FAIL" : "OK") << " argmax\n";

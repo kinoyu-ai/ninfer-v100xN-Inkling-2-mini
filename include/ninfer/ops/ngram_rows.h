@@ -25,6 +25,9 @@ enum class NgramRowFormat : std::uint8_t {
     // width / 32 ggml Q8_0 blocks of 32 values, 34 bytes each: an FP16 scale d followed by
     // 32 signed int8 codes, value i = d * code i. The stored GGUF bytes are unchanged.
     Q8_0,
+    // width / 32 ggml Q5_1 blocks of 32 values, 24 bytes each: FP16 d, FP16 m, 4 bytes of 5th
+    // bits (qh) and 16 bytes of nibbles (qs); value i = d * (lo_or_hi_i | (((qh >> i) & 1) << 4)) + m.
+    Q5_1,
 };
 
 // The bytes of one `width`-wide row in `format`; refuses a width that is not a multiple of 32 up to

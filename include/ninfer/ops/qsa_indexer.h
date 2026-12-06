@@ -39,11 +39,12 @@ namespace ninfer::ops {
  * `projection` is BF16 [640, tokens] (4 query heads of 128, then the key) for the consecutive
  * positions `first_position` .. `first_position + tokens - 1`; `first_position` is a device I32
  * word, so a call captured in a graph replays at whatever position the word holds. `pooled` is
- * FP32 [128, capacity], the sequence's pooled keys by block, sized by the caller for every
+ * FP32 or FP16 [128, capacity], the sequence's pooled keys by block, sized by the caller for every
  * position it will reach (blocks at or past `capacity` are neither pooled nor selected); `tail`
  * FP32 [128, 3] the raw keys of the incomplete block before `first_position` (slot = position
  * mod 4). The oracle evaluates in FP64 from the
- * represented inputs (angles as above); pooled keys are compared as FP32, and a selection must
+ * represented inputs (angles as above); pooled keys are compared as FP32 (or rounded to FP16 when
+ * `pooled` is FP16), and a selection must
  * equal the oracle's up to blocks whose FP64 scores tie the 512th within 1e-5 relative.
  */
 struct QsaIndexerWeights {

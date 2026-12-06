@@ -6,6 +6,7 @@
 // hyper_connection_expand, which must widen the embedding into every stream exactly, and its MTP
 // form, which adds each stream's own term.
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/op_tester.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -503,6 +505,212 @@ int main() {
         (void)ops::hyper_connection_read_workspace_bytes(4, 5120, 320, 1);
     } catch (const std::invalid_argument&) { refused = true; }
     failures += refused ? 0 : 1;
+
+    // Direct-P2P 16-byte float4 sentinel TP2 packet AllReduce fused with hc_write_read / hc_write:
+    // verifies exact bit parity against hc_write_read(a + b) across 2 GPUs when P2P is available,
+    // or single-GPU loopback (a + a) otherwise, across multiple epochs and both rounding modes.
+    {
+        use_geometry(2048, 256);
+        int dev_count = 0, p01 = 0, p10 = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&dev_count));
+        bool two_gpu = false;
+        if (dev_count >= 2) {
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&p01, 0, 1));
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&p10, 1, 0));
+            two_gpu = (p01 != 0 && p10 != 0);
+        }
+        if (two_gpu) {
+            CUDA_CHECK(cudaSetDevice(0));
+            const cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) { CUDA_CHECK(e0); }
+            CUDA_CHECK(cudaSetDevice(1));
+            const cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) { CUDA_CHECK(e1); }
+            CUDA_CHECK(cudaSetDevice(0));
+        }
+        const std::size_t pkt_bytes = ops::hyper_connection_tp2_packet_bytes(kHidden);
+        void *pkt0 = nullptr, *pkt1 = nullptr;
+        cudaStream_t s0 = nullptr, s1 = nullptr;
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaMalloc(&pkt0, pkt_bytes));
+        CUDA_CHECK(cudaStreamCreate(&s0));
+        ops::hyper_connection_tp2_packet_init(pkt0, kHidden, s0);
+        if (two_gpu) {
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaMalloc(&pkt1, pkt_bytes));
+            CUDA_CHECK(cudaStreamCreate(&s1));
+            ops::hyper_connection_tp2_packet_init(pkt1, kHidden, s1);
+            CUDA_CHECK(cudaStreamSynchronize(s1));
+            CUDA_CHECK(cudaSetDevice(0));
+        } else {
+            pkt1 = pkt0;
+            s1   = s0;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s0));
+
+        for (const int tokens : {1, 3, 4}) {
+            for (const bool round_bf16 : {false, true}) {
+                for (int epoch = 0; epoch < 3; ++epoch) {
+                    const std::uint32_t seed = 7000u + tokens * 10u + (round_bf16 ? 5u : 0u) + epoch;
+                    const auto make_rand     = [](std::size_t n, float lo, float hi, std::uint32_t s) {
+                        std::vector<float> v(n);
+                        fill_uniform(v, s, lo, hi);
+                        return v;
+                    };
+                    auto stack_h = make_rand(std::size_t(tokens) * kWidth, -1.0f, 1.0f, seed);
+                    auto p0_h    = make_rand(std::size_t(tokens) * kHidden, -0.5f, 0.5f, seed + 1);
+                    auto p1_h = two_gpu ? make_rand(std::size_t(tokens) * kHidden, -0.5f, 0.5f, seed + 2)
+                                        : p0_h;
+                    auto prev_inj_h = make_rand(std::size_t(tokens) * kStreams, 0.1f, 1.5f, seed + 3);
+                    auto norm_f     = make_rand(kWidth, -0.3f, 0.3f, seed + 4);
+                    auto norm_bf16  = encode_bf16(norm_f);
+                    auto down_f     = make_rand(std::size_t(kLowrank) * kWidth, -0.1f, 0.1f, seed + 5);
+                    auto up_f       = make_rand(std::size_t(kWidth) * kLowrank, -0.1f, 0.1f, seed + 6);
+                    auto inj_f      = make_rand(std::size_t(kStreams) * kWidth, -0.1f, 0.1f, seed + 7);
+                    auto down_q8    = encode_q8_0(down_f);
+                    auto up_q8      = encode_q8_0(up_f);
+                    auto inj_q8     = encode_q8_0(inj_f);
+
+                    // Reference sum on GPU 0 via hyper_connection_write_read.
+                    std::vector<float> sum_f(p0_h.size());
+                    std::vector<std::uint16_t> sum_bf16(p0_h.size());
+                    for (std::size_t i = 0; i < p0_h.size(); ++i) {
+                        sum_f[i]    = p0_h[i] + p1_h[i];
+                        sum_bf16[i] = f32_to_bf16(sum_f[i]);
+                    }
+                    CUDA_CHECK(cudaSetDevice(0));
+                    const std::size_t ws_bytes =
+                        ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens);
+                    DeviceArena ws_ref(ws_bytes), ws0(ws_bytes);
+                    DeviceBuffer d_stack_ref(stack_h.size() * 4), d_norm0(norm_bf16.size() * 2),
+                        d_down0(down_q8.size()), d_up0(up_q8.size()), d_inj0(inj_q8.size()),
+                        d_prev0(prev_inj_h.size() * 4), d_y_ref(round_bf16 ? sum_bf16.size() * 2 : sum_f.size() * 4),
+                        d_mixed_ref(std::size_t(tokens) * kHidden * 2),
+                        d_inj_out_ref(std::size_t(tokens) * kStreams * 4);
+                    d_stack_ref.copy_from_host(stack_h.data(), d_stack_ref.bytes);
+                    d_norm0.copy_from_host(norm_bf16.data(), d_norm0.bytes);
+                    d_down0.copy_from_host(down_q8.data(), d_down0.bytes);
+                    d_up0.copy_from_host(up_q8.data(), d_up0.bytes);
+                    d_inj0.copy_from_host(inj_q8.data(), d_inj0.bytes);
+                    d_prev0.copy_from_host(prev_inj_h.data(), d_prev0.bytes);
+                    if (round_bf16) {
+                        d_y_ref.copy_from_host(sum_bf16.data(), d_y_ref.bytes);
+                    } else {
+                        d_y_ref.copy_from_host(sum_f.data(), d_y_ref.bytes);
+                    }
+                    Tensor t_norm0(d_norm0.p, DType::BF16, {kWidth});
+                    ops::HyperConnectionWeights w0{
+                        &t_norm0,
+                        {d_down0.p, ops::HyperConnectionMatrix::Format::Q8_0},
+                        {d_up0.p, ops::HyperConnectionMatrix::Format::Q8_0},
+                        {d_inj0.p, ops::HyperConnectionMatrix::Format::Q8_0},
+                        true};
+                    Tensor t_stack_ref(d_stack_ref.p, DType::FP32, {kHidden, kStreams, tokens});
+                    Tensor t_prev0(d_prev0.p, DType::FP32, {kStreams, tokens});
+                    Tensor t_y_ref(d_y_ref.p, round_bf16 ? DType::BF16 : DType::FP32, {kHidden, tokens});
+                    Tensor t_mixed_ref(d_mixed_ref.p, DType::BF16, {kHidden, tokens});
+                    Tensor t_inj_ref(d_inj_out_ref.p, DType::FP32, {kStreams, tokens});
+                    ops::hyper_connection_write_read(t_stack_ref, t_y_ref, t_prev0, w0, kEps, ws_ref,
+                                                     t_mixed_ref, &t_inj_ref, s0);
+
+                    // TP2 packet AR + write_read on rank 0 (and rank 1 if 2 GPUs).
+                    DeviceBuffer d_stack0(stack_h.size() * 4), d_p0(p0_h.size() * 4),
+                        d_mixed0(std::size_t(tokens) * kHidden * 2),
+                        d_inj_out0(std::size_t(tokens) * kStreams * 4);
+                    d_stack0.copy_from_host(stack_h.data(), d_stack0.bytes);
+                    d_p0.copy_from_host(p0_h.data(), d_p0.bytes);
+                    Tensor t_stack0(d_stack0.p, DType::FP32, {kHidden, kStreams, tokens});
+                    Tensor t_p0(d_p0.p, DType::FP32, {kHidden, tokens});
+                    Tensor t_mixed0(d_mixed0.p, DType::BF16, {kHidden, tokens});
+                    Tensor t_inj0(d_inj_out0.p, DType::FP32, {kStreams, tokens});
+
+                    std::unique_ptr<DeviceArena> ws1;
+                    std::unique_ptr<DeviceBuffer> d_stack1, d_norm1, d_down1, d_up1, d_inj1, d_prev1,
+                        d_p1, d_mixed1, d_inj_out1;
+                    if (two_gpu) {
+                        CUDA_CHECK(cudaSetDevice(1));
+                        ws1        = std::make_unique<DeviceArena>(ws_bytes);
+                        d_stack1   = std::make_unique<DeviceBuffer>(stack_h.size() * 4);
+                        d_norm1    = std::make_unique<DeviceBuffer>(norm_bf16.size() * 2);
+                        d_down1    = std::make_unique<DeviceBuffer>(down_q8.size());
+                        d_up1      = std::make_unique<DeviceBuffer>(up_q8.size());
+                        d_inj1     = std::make_unique<DeviceBuffer>(inj_q8.size());
+                        d_prev1    = std::make_unique<DeviceBuffer>(prev_inj_h.size() * 4);
+                        d_p1       = std::make_unique<DeviceBuffer>(p1_h.size() * 4);
+                        d_mixed1   = std::make_unique<DeviceBuffer>(std::size_t(tokens) * kHidden * 2);
+                        d_inj_out1 = std::make_unique<DeviceBuffer>(std::size_t(tokens) * kStreams * 4);
+                        d_stack1->copy_from_host(stack_h.data(), d_stack1->bytes);
+                        d_norm1->copy_from_host(norm_bf16.data(), d_norm1->bytes);
+                        d_down1->copy_from_host(down_q8.data(), d_down1->bytes);
+                        d_up1->copy_from_host(up_q8.data(), d_up1->bytes);
+                        d_inj1->copy_from_host(inj_q8.data(), d_inj1->bytes);
+                        d_prev1->copy_from_host(prev_inj_h.data(), d_prev1->bytes);
+                        d_p1->copy_from_host(p1_h.data(), d_p1->bytes);
+                        Tensor t_norm1(d_norm1->p, DType::BF16, {kWidth});
+                        ops::HyperConnectionWeights w1{
+                            &t_norm1,
+                            {d_down1->p, ops::HyperConnectionMatrix::Format::Q8_0},
+                            {d_up1->p, ops::HyperConnectionMatrix::Format::Q8_0},
+                            {d_inj1->p, ops::HyperConnectionMatrix::Format::Q8_0},
+                            true};
+                        Tensor t_stack1(d_stack1->p, DType::FP32, {kHidden, kStreams, tokens});
+                        Tensor t_prev1(d_prev1->p, DType::FP32, {kStreams, tokens});
+                        Tensor t_p1(d_p1->p, DType::FP32, {kHidden, tokens});
+                        Tensor t_mixed1(d_mixed1->p, DType::BF16, {kHidden, tokens});
+                        Tensor t_inj1(d_inj_out1->p, DType::FP32, {kStreams, tokens});
+                        ops::hyper_connection_tp2_packet_ar_write_read(
+                            t_p1, round_bf16, {pkt1, pkt0}, t_stack1, t_prev1, w1, kEps, *ws1,
+                            t_mixed1, &t_inj1, s1);
+                        CUDA_CHECK(cudaSetDevice(0));
+                    }
+                    ops::hyper_connection_tp2_packet_ar_write_read(
+                        t_p0, round_bf16, {pkt0, pkt1}, t_stack0, t_prev0, w0, kEps, ws0, t_mixed0,
+                        &t_inj0, s0);
+                    CUDA_CHECK(cudaStreamSynchronize(s0));
+                    if (two_gpu) {
+                        CUDA_CHECK(cudaSetDevice(1));
+                        CUDA_CHECK(cudaStreamSynchronize(s1));
+                        CUDA_CHECK(cudaSetDevice(0));
+                    }
+                    const std::string tag = "tp2_pkt T=" + std::to_string(tokens) +
+                                            (round_bf16 ? " bf16" : " fp32") + " ep=" +
+                                            std::to_string(epoch);
+                    failures += verify_exact((tag + " stack0").c_str(),
+                                             from_device<std::uint32_t>(d_stack0.p, stack_h.size()),
+                                             from_device<std::uint32_t>(d_stack_ref.p, stack_h.size()));
+                    failures += verify_exact(
+                        (tag + " mixed0").c_str(),
+                        from_device<std::uint16_t>(d_mixed0.p, std::size_t(tokens) * kHidden),
+                        from_device<std::uint16_t>(d_mixed_ref.p, std::size_t(tokens) * kHidden));
+                    failures += verify_exact(
+                        (tag + " inj0").c_str(),
+                        from_device<std::uint32_t>(d_inj_out0.p, std::size_t(tokens) * kStreams),
+                        from_device<std::uint32_t>(d_inj_out_ref.p, std::size_t(tokens) * kStreams));
+                    if (two_gpu) {
+                        CUDA_CHECK(cudaSetDevice(1));
+                        const auto s1_bits = from_device<std::uint32_t>(d_stack1->p, stack_h.size());
+                        const auto m1_bits =
+                            from_device<std::uint16_t>(d_mixed1->p, std::size_t(tokens) * kHidden);
+                        CUDA_CHECK(cudaSetDevice(0));
+                        failures += verify_exact((tag + " stack1").c_str(), s1_bits,
+                                                 from_device<std::uint32_t>(d_stack_ref.p, stack_h.size()));
+                        failures += verify_exact(
+                            (tag + " mixed1").c_str(), m1_bits,
+                            from_device<std::uint16_t>(d_mixed_ref.p, std::size_t(tokens) * kHidden));
+                    }
+                }
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        CUDA_CHECK(cudaStreamDestroy(s0));
+        CUDA_CHECK(cudaFree(pkt0));
+        if (two_gpu) {
+            CUDA_CHECK(cudaSetDevice(1));
+            CUDA_CHECK(cudaStreamDestroy(s1));
+            CUDA_CHECK(cudaFree(pkt1));
+            CUDA_CHECK(cudaSetDevice(0));
+        }
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " hyper_connection\n";
     return failures == 0 ? 0 : 1;
 }

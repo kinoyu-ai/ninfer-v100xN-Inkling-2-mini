@@ -110,8 +110,10 @@ struct GgufMoeWeights {
 };
 
 // `scaled` is true when any call using the arena has a non-null expert scale table.
+// `hidden` selects the model geometry (2560 Flash-Next, 2048 Qwen4-35B-A3B, or 0 for the max).
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens,
-                                                           bool scaled = false);
+                                                           bool scaled = false,
+                                                           std::int32_t hidden = 0);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -181,11 +183,14 @@ struct GgufMoeDecode {
     unsigned long long* fixed = nullptr; // [tokens][hidden], a completion counter, group counts
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.
-    void* records = nullptr;
-    void* inputs  = nullptr;
-    void* middles = nullptr;
-    cudaEvent_t join = nullptr; // the shared expert's side stream, when it ran on one
+    void* records        = nullptr;
+    void* inputs         = nullptr;
+    void* middles        = nullptr;
+    void* shared_middles = nullptr; // prepared q8_1 shared middles [tokens][shared_width]
+    cudaEvent_t join     = nullptr; // the shared expert's side stream, when it ran on one
     cudaEvent_t prepared = nullptr; // open's preparation on the side stream, until begin
+    bool has_shared      = false;   // shared expert wrote into fixed
+    bool shared_up_done  = false;   // shared_up already ran inside open_part
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
@@ -225,12 +230,28 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
  * combine are device memory of the stream's device.
  */
 [[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t tokens,
-                                                                bool scaled = false);
+                                                                bool scaled = false,
+                                                                std::int32_t hidden = 0);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,
                            WorkspaceArena& workspace, Tensor& fixed, cudaStream_t stream,
                            const GgufMoeSide* side = nullptr);
+// Decode-form TP part overlapped with routing and stored directly into FP32 `y` [hidden, tokens]:
+// open_part quantizes m, zeroes group counters, and runs shared gate/up (+ middle quantization) on
+// `side.stream` beside the router; part_f32 waits for open_part, runs shared down beside routed
+// gate/up, and computes compacted row-major routed down directly into `y` (exact bit-for-bit match
+// with moe_experts_gguf_part + moe_experts_gguf_combine).
+[[nodiscard]] GgufMoeDecode
+moe_experts_gguf_decode_open_part(const Tensor& m, bool with_shared, const GgufMoeWeights& banks,
+                                  WorkspaceArena& workspace, cudaStream_t stream,
+                                  const GgufMoeSide& side);
+void moe_experts_gguf_decode_part_f32(const GgufMoeDecode& opened, const Tensor& m,
+                                      const Tensor& ids, const Tensor& weights,
+                                      const Tensor* shared, const GgufMoeWeights& banks,
+                                      std::int32_t expert_begin, std::int32_t expert_end,
+                                      WorkspaceArena& workspace, Tensor& y, cudaStream_t stream,
+                                      const GgufMoeSide* side = nullptr);
 void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStream_t stream);
 
 /**

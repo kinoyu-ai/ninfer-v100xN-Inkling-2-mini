@@ -69,7 +69,8 @@ __launch_bounds__(Block) __global__
     void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out,
                                     std::int32_t input_d, std::int64_t rows, float eps,
-                                    gguf::Q8Sink q8) {
+                                    gguf::Q8Sink q8,
+                                    const std::int32_t* input_columns = nullptr) {
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
@@ -80,8 +81,19 @@ __launch_bounds__(Block) __global__
     const std::int64_t row         = static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
     if (row >= rows) { return; }
 
+    std::int64_t src_row = row;
+    if constexpr (Quantize) {
+        if (input_columns != nullptr) {
+            const int heads        = q8.k / d;
+            const std::int64_t col = row / heads;
+            const int dst_head     = static_cast<int>(row % heads);
+            const int src_head     = input_columns[dst_head * d] / d;
+            src_row                = col * heads + src_head;
+        }
+    }
+
     const int pairs             = d / 2;
-    const std::int64_t row_base = row * static_cast<std::int64_t>(pairs);
+    const std::int64_t row_base = src_row * static_cast<std::int64_t>(pairs);
     __nv_bfloat162 values[kMaxPairsPerLane];
     __nv_bfloat162 weights[kMaxPairsPerLane];
     __nv_bfloat162 gates[kMaxPairsPerLane];

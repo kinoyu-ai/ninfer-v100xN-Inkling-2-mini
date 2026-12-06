@@ -7,6 +7,8 @@
 #include "core/device_wait.h"
 #include "core/host_pages.h"
 #include "core/file_read_error.h"
+#include "core/paged_kv_page.h"
+#include "core/paged_kv_storage.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -40,6 +42,11 @@
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -366,6 +373,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+    // Once weights are device-resident, drop the artifact file's clean OS page-cache copy before
+    // allocating a large RAM n-gram table and host KV pool so page-cache pressure does not swap
+    // resident n-gram pages out on 48-64 GiB hosts.
+    if (load.experts == ExpertResidency::Device && table.residency == NgramResidency::Ram &&
+        !options.artifact_path.empty()) {
+        const int fd = ::open(options.artifact_path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+    }
+#endif
     materialize.complete();
     const auto free_bytes = [&] {
         RankBinding bind(device, 0);
@@ -428,9 +448,69 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    // Host and disk experts trade device KV for expert slots by default.
-    executor.kv_resident = options.kv_resident_positions.value_or(
-        options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    // Size KV and indexer residency against what remains free after loading weights: host and disk
+    // experts trade device KV for expert slots by default, and device-resident models whose
+    // max_context KV would overflow VRAM automatically stream sparse-attention KV from pinned host
+    // RAM (and use FP16 pooled indexer keys when FP32 keys would crowd VRAM or on Volta >= 128K).
+    const std::vector<std::uint64_t> free_ranks = rank_free_bytes(device);
+    const std::uint64_t kv_pages =
+        (std::uint64_t(executor.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    const std::uint64_t bytes_per_token_head =
+        paged_kv_storage_layout(executor.kv_cache, static_cast<std::int32_t>(text.head_dim))
+            .physical_bytes_per_token_head();
+    const std::uint64_t pooled_slots =
+        std::uint64_t(executor.max_context) / text.indexer_compress_ratio + 1;
+    std::uint64_t qsa_layers = 0;
+    for (const auto kind : text.layer_types) {
+        if (kind == models::qwen4_exp::MixerKind::SparseAttention) { ++qsa_layers; }
+    }
+    bool need_streamed_kv = false;
+    bool need_fp16_index  = false;
+    bool any_volta        = false;
+    std::uint64_t min_free = free_ranks.empty() ? 0 : free_ranks.front();
+    for (std::size_t r = 0; r < free_ranks.size(); ++r) {
+        min_free = std::min(min_free, free_ranks[r]);
+        if (device.rank(r).compute_capability() == 70) { any_volta = true; }
+        std::uint64_t r_qsa_layers = 0;
+        std::uint64_t r_heads      = text.num_key_value_heads;
+        if (model->tensor_parallel()) {
+            if (r < model->attention_ranks()) {
+                r_qsa_layers = qsa_layers;
+                r_heads      = model->share(r).kv_head_end - model->share(r).kv_head_begin;
+            }
+        } else {
+            for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) {
+                if (text.layer_types[i] == models::qwen4_exp::MixerKind::SparseAttention &&
+                    model->stages().placement(i).stage == r) {
+                    ++r_qsa_layers;
+                }
+            }
+        }
+        const std::uint64_t r_mtp_layers = (mtp && r == model->head_rank()) ? 1 : 0;
+        const std::uint64_t r_kv_bytes =
+            (r_qsa_layers * r_heads + r_mtp_layers * text.num_key_value_heads) * kv_pages *
+            kPagedKVPageSize * bytes_per_token_head * executor.sequences;
+        const std::uint64_t r_fp32_pooled = (r_qsa_layers + r_mtp_layers) *
+                                            std::uint64_t(text.indexer_head_dim) * pooled_slots *
+                                            4 * executor.sequences;
+        constexpr std::uint64_t kHeadroom = 768ULL << 20;
+        if (r_kv_bytes + r_fp32_pooled / 2 + kHeadroom > free_ranks[r]) {
+            need_streamed_kv = true;
+        }
+        if (r_fp32_pooled + kHeadroom > free_ranks[r]) { need_fp16_index = true; }
+    }
+    if (options.kv_resident_positions) {
+        executor.kv_resident = *options.kv_resident_positions;
+    } else if (options.expert_residency != ExpertResidency::Device) {
+        executor.kv_resident = kDefaultKvResidentPositions;
+    } else if (need_streamed_kv) {
+        executor.kv_resident = min_free < (2ULL << 30)   ? 8192U
+                               : min_free < (3ULL << 30) ? 16384U
+                                                         : kDefaultKvResidentPositions;
+    } else {
+        executor.kv_resident = 0;
+    }
+    executor.indexer_fp16 = need_fp16_index || (any_volta && executor.max_context >= 131072U);
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -508,11 +588,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "%s: %zu stage(s), prompt chunks of %u tokens, %s, n-gram table %s, state "
-                       "%.0f MiB, workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
+                       "%.0f MiB (host KV %.0f MiB, indexer %s), workspace %.0f MiB, expert cache "
+                       "%.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(), executor.prefill_chunk,
                        mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
+                       double(instance->executor->memory().host_kv_bytes) / 1048576.0,
+                       executor.indexer_fp16 ? "fp16" : "fp32",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
@@ -3122,6 +3205,12 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
+    [[nodiscard]] bool pure_greedy(const Request& r, const SampleRow& row) const noexcept {
+        return row.params->temperature == 0.0F && !row.counts && !row.logprobs && !r.constrained &&
+               row.mask == nullptr && row.readout == nullptr &&
+               r.options.execution.bad_words.empty();
+    }
+
     // One batched decode step of the requests that feed one token, whose experts read their weights
     // once. A grammar row whose mask is still being computed keeps its logits for later; the step
     // itself does not wait for the mask.
@@ -3134,6 +3223,35 @@ struct Qwen4ExpCore::Impl {
             tokens.push_back(request->feed.front());
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
+        }
+        if (batch.size() == 1 && executor.supports_greedy_argmax() && mask_ready(*batch[0])) {
+            const SampleRow row = sample_row(*batch[0]);
+            if (pure_greedy(*batch[0], row)) {
+                executor.decode(sequences, tokens, /*argmax_only=*/true);
+                const auto& request = batch[0];
+                slots[request->slot].fed.push_back(request->feed.front());
+                request->position += 1;
+                TokenId winner = -1;
+                {
+                    RankBinding bind(device, executor.head_rank());
+                    auto* staged            = static_cast<std::int32_t*>(host_sample->data());
+                    const Tensor argmax_out = executor.greedy_argmax(1);
+                    CUDA_CHECK(cudaMemcpyAsync(staged, argmax_out.data, sizeof(std::int32_t),
+                                               cudaMemcpyDeviceToHost, executor.head_stream()));
+                    CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+                    winner = staged[0];
+                }
+                executor.raise_service_failure();
+                if (drafts > 0) { ++request->speculative.fallback_steps; }
+                try {
+                    if (winner < 0 || std::uint32_t(winner) >= domain) {
+                        throw_numerical_failure(*request);
+                    }
+                    accept(request, winner, nullptr, Draws{});
+                    next_mask(request);
+                } catch (...) { fail(request, std::current_exception()); }
+                return;
+            }
         }
         executor.decode(sequences, tokens);
         const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
@@ -3333,135 +3451,175 @@ struct Qwen4ExpCore::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        std::vector<SampleRow> rows;
+        rows.reserve(b);
+        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
+        const bool greedy_fast = b == 1 && executor.supports_greedy_argmax() &&
+                                 verified_columns <= 8 && pure_greedy(*batch[0], rows[0]);
+        executor.verify(sequences, tokens, widths, /*argmax_only=*/greedy_fast);
 
         RankBinding bind(device, executor.head_rank());
         const cudaStream_t stream = executor.head_stream();
-        std::vector<SampleRow> rows;
-        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
-        // The rows' sampling, each column of a structured row masked as its drafts before it leave
-        // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
-        auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
+        auto* staged              = static_cast<std::int32_t*>(host_spec->data());
+        auto* host                = staged + b * (k + 2);
         std::vector<std::string> mask_failures(b);
-        bool masked = false;
-        for (std::size_t j = 0; j < b; ++j) {
-            const SampleRow& row = rows[j];
-            ops::SamplingConfig config;
-            config.temperature       = row.params->temperature;
-            config.top_k             = row.params->top_k;
-            config.top_p             = row.params->top_p;
-            config.min_p             = row.params->min_p;
-            config.presence_penalty =
-                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
-            config.frequency_penalty =
-                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
-            config.seed              = row.params->seed;
-            config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
-                                                          : ops::kSampleDrawInverseCdf;
-            config.token_counts      = row.counts ? static_cast<std::int32_t*>(token_counts.p) +
-                                                        std::size_t(row.slot) * domain
-                                                  : nullptr;
-            if (const auto& job = column_masks[j]) {
-                job->wait();
-                batch[j]->mask_cost.observe(job->seconds());
-                mask_failures[j] = runtime::grammar_mask_problem(*job);
-                if (mask_failures[j].empty()) {
-                    // Columns past the row's own drafts are never taken; they stay unrestricted.
-                    auto* words = static_cast<std::uint32_t*>(host_mask->data()) + j * w * mask_words();
-                    std::copy_n(job->masks(), job->columns() * mask_words(), words);
-                    std::fill(words + job->columns() * mask_words(), words + w * mask_words(),
-                              ~std::uint32_t{0});
-                    config.token_mask =
-                        static_cast<const std::uint32_t*>(token_mask.p) + j * w * mask_words();
-                    config.token_mask_stride = static_cast<std::int32_t>(mask_words());
-                    masked                   = true;
-                }
-            }
-            configs[j] = config;
-        }
-        if (masked) {
-            CUDA_CHECK(cudaMemcpyAsync(token_mask.p, host_mask->data(),
-                                       b * w * mask_words() * sizeof(std::uint32_t),
-                                       cudaMemcpyHostToDevice, stream));
-        }
-        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, b * sizeof(ops::SamplingConfig),
-                                   cudaMemcpyHostToDevice, stream));
-        // Drafts, live draft counts and the tokens each request fed before the round.
-        auto* staged = static_cast<std::int32_t*>(host_spec->data());
-        std::copy(proposed.begin(), proposed.end(), staged);
-        for (std::size_t j = 0; j < b; ++j) {
-            staged[b * k + j]     = static_cast<std::int32_t>(draft_extents[j]);
-            staged[b * k + b + j] = static_cast<std::int32_t>(batch[j]->position);
-        }
-        // Past the licensed run (b * (k + 2) + b * w + 2 * b): the rows' first columns.
-        auto* staged_starts = staged + b * (k + 4) + b * w;
-        std::copy(starts.begin(), starts.end(), staged_starts);
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_drafts.p, staged, b * k * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_extents.p, staged + b * k, b * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_lengths.p, staged + b * k + b, b * 4,
-                                   cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_columns.p, staged_starts, b * 4, cudaMemcpyHostToDevice,
-                                   stream));
-        const auto rows_n         = static_cast<std::int32_t>(b);
-        const Tensor logits       = executor.logits(static_cast<std::uint32_t>(verified_columns));
-        const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
-        const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
-        // The tokens' logprob records, from the distributions their columns are drawn from,
-        // before the acceptance adds the round's tokens to the penalty counts.
-        const bool gather     = std::any_of(rows.begin(), rows.end(),
-                                            [](const SampleRow& row) { return row.logprobs; });
-        const std::size_t top = b * w * kMaximumTokenLogprobs;
-        auto* host_ids        = static_cast<std::int32_t*>(host_logprobs->data());
+        auto* host_ids = static_cast<std::int32_t*>(host_logprobs->data());
         auto* host_values =
             reinterpret_cast<float*>(host_ids + slots.size() * w * kMaximumTokenLogprobs);
-        if (gather) {
-            Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, columns, rows_n});
-            Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, columns, rows_n});
-            Tensor lse(logprob_lse.p, DType::FP32, {columns, rows_n});
-            const Tensor flag(logprob_flag.p, DType::I32, {1});
-            ops::logprob_topk(logits.view({logits.ne[0], columns, rows_n}), device_config, &drafted,
-                              static_cast<std::int32_t>(domain), ids, values, lse, flag,
-                              *sample_workspace, stream);
-            CUDA_CHECK(cudaMemcpyAsync(host_ids, logprob_ids.p, top * sizeof(std::int32_t),
+        const Tensor logits = greedy_fast
+                                  ? Tensor{}
+                                  : executor.logits(static_cast<std::uint32_t>(verified_columns));
+        if (greedy_fast) {
+            const Tensor argmax_out =
+                executor.greedy_argmax(static_cast<std::uint32_t>(verified_columns));
+            CUDA_CHECK(cudaMemcpyAsync(staged, argmax_out.data,
+                                       std::size_t(verified_columns) * sizeof(std::int32_t),
                                        cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(host_values, logprob_values.p, top * sizeof(float),
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            instance.executor->raise_service_failure();
+            const std::size_t ext = draft_extents[0];
+            std::int32_t drafts_n = 0;
+            bool span_finite      = true;
+            while (std::size_t(drafts_n) < ext) {
+                const std::int32_t tok = staged[drafts_n];
+                if (tok < 0 || std::uint32_t(tok) >= domain) {
+                    span_finite = false;
+                    break;
+                }
+                if (tok != proposed[std::size_t(drafts_n)]) { break; }
+                ++drafts_n;
+            }
+            const std::int32_t terminal = staged[drafts_n];
+            if (terminal < 0 || std::uint32_t(terminal) >= domain) { span_finite = false; }
+            if (!span_finite) {
+                host[0]     = -1;
+                host[w]     = 1;
+                host[w + 1] = 0;
+            } else {
+                for (std::int32_t i = 0; i < drafts_n; ++i) { host[i] = proposed[std::size_t(i)]; }
+                host[drafts_n] = terminal;
+                host[w]        = drafts_n + 1;
+                host[w + 1]    = drafts_n;
+            }
+        } else {
+            // The rows' sampling, each column of a structured row masked as its drafts before it leave
+            // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
+            auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
+            bool masked   = false;
+            for (std::size_t j = 0; j < b; ++j) {
+                const SampleRow& row = rows[j];
+                ops::SamplingConfig config;
+                config.temperature = row.params->temperature;
+                config.top_k       = row.params->top_k;
+                config.top_p       = row.params->top_p;
+                config.min_p       = row.params->min_p;
+                config.presence_penalty =
+                    row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+                config.frequency_penalty =
+                    row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
+                config.seed         = row.params->seed;
+                config.draw         = row.params->gumbel ? ops::kSampleDrawGumbel
+                                                         : ops::kSampleDrawInverseCdf;
+                config.token_counts = row.counts ? static_cast<std::int32_t*>(token_counts.p) +
+                                                       std::size_t(row.slot) * domain
+                                                 : nullptr;
+                if (const auto& job = column_masks[j]) {
+                    job->wait();
+                    batch[j]->mask_cost.observe(job->seconds());
+                    mask_failures[j] = runtime::grammar_mask_problem(*job);
+                    if (mask_failures[j].empty()) {
+                        // Columns past the row's own drafts are never taken; they stay unrestricted.
+                        auto* words =
+                            static_cast<std::uint32_t*>(host_mask->data()) + j * w * mask_words();
+                        std::copy_n(job->masks(), job->columns() * mask_words(), words);
+                        std::fill(words + job->columns() * mask_words(), words + w * mask_words(),
+                                  ~std::uint32_t{0});
+                        config.token_mask =
+                            static_cast<const std::uint32_t*>(token_mask.p) + j * w * mask_words();
+                        config.token_mask_stride = static_cast<std::int32_t>(mask_words());
+                        masked                   = true;
+                    }
+                }
+                configs[j] = config;
+            }
+            if (masked) {
+                CUDA_CHECK(cudaMemcpyAsync(token_mask.p, host_mask->data(),
+                                           b * w * mask_words() * sizeof(std::uint32_t),
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, b * sizeof(ops::SamplingConfig),
+                                       cudaMemcpyHostToDevice, stream));
+            // Drafts, live draft counts and the tokens each request fed before the round.
+            std::copy(proposed.begin(), proposed.end(), staged);
+            for (std::size_t j = 0; j < b; ++j) {
+                staged[b * k + j]     = static_cast<std::int32_t>(draft_extents[j]);
+                staged[b * k + b + j] = static_cast<std::int32_t>(batch[j]->position);
+            }
+            // Past the licensed run (b * (k + 2) + b * w + 2 * b): the rows' first columns.
+            auto* staged_starts = staged + b * (k + 4) + b * w;
+            std::copy(starts.begin(), starts.end(), staged_starts);
+            CUDA_CHECK(
+                cudaMemcpyAsync(spec_drafts.p, staged, b * k * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(spec_extents.p, staged + b * k, b * 4,
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(spec_lengths.p, staged + b * k + b, b * 4,
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(spec_columns.p, staged_starts, b * 4,
+                                       cudaMemcpyHostToDevice, stream));
+            const auto rows_n         = static_cast<std::int32_t>(b);
+            const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
+            const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
+            // The tokens' logprob records, from the distributions their columns are drawn from,
+            // before the acceptance adds the round's tokens to the penalty counts.
+            const bool gather     = std::any_of(rows.begin(), rows.end(),
+                                                [](const SampleRow& row) { return row.logprobs; });
+            const std::size_t top = b * w * kMaximumTokenLogprobs;
+            if (gather) {
+                Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, columns, rows_n});
+                Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, columns, rows_n});
+                Tensor lse(logprob_lse.p, DType::FP32, {columns, rows_n});
+                const Tensor flag(logprob_flag.p, DType::I32, {1});
+                ops::logprob_topk(logits.view({logits.ne[0], columns, rows_n}), device_config,
+                                  &drafted, static_cast<std::int32_t>(domain), ids, values, lse,
+                                  flag, *sample_workspace, stream);
+                CUDA_CHECK(cudaMemcpyAsync(host_ids, logprob_ids.p, top * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(host_values, logprob_values.p, top * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            for (std::size_t j = 0; j < b; ++j) {
+                if (!rows[j].counts) { continue; }
+                const std::size_t at = std::size_t(rows[j].slot) * domain * sizeof(std::int32_t);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(counts_backup.p) + at,
+                                           static_cast<const std::byte*>(token_counts.p) + at,
+                                           std::size_t(domain) * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            Tensor targets(spec_targets.p, DType::I32, {verified_columns});
+            ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
+            Tensor extents(spec_extents.p, DType::I32, {rows_n});
+            Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+            Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
+            Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
+            Tensor counts(spec_counts.p, DType::I32, {rows_n});
+            Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+            {
+                auto scope = sample_workspace->scope();
+                const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+                ops::speculative_accept_coupled_drafts(
+                    targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
+                    accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
+                    stream, &column_starts);
+            }
+            CUDA_CHECK(
+                cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4,
                                        cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            instance.executor->raise_service_failure();
         }
-        for (std::size_t j = 0; j < b; ++j) {
-            if (!rows[j].counts) { continue; }
-            const std::size_t at = std::size_t(rows[j].slot) * domain * sizeof(std::int32_t);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(counts_backup.p) + at,
-                                       static_cast<const std::byte*>(token_counts.p) + at,
-                                       std::size_t(domain) * sizeof(std::int32_t),
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
-        Tensor targets(spec_targets.p, DType::I32, {verified_columns});
-        ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        Tensor extents(spec_extents.p, DType::I32, {rows_n});
-        Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
-        Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-        Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-        Tensor counts(spec_counts.p, DType::I32, {rows_n});
-        Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
-        {
-            auto scope = sample_workspace->scope();
-            const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
-            ops::speculative_accept_coupled_drafts(
-                targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
-                accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                stream, &column_starts);
-        }
-        auto* host = staged + b * (k + 2);
-        CUDA_CHECK(
-            cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                   stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        instance.executor->raise_service_failure();
 
         // The output policy takes its part of each licensed run; the executor then keeps the tokens
         // fed up to the last one taken.
@@ -3530,7 +3688,10 @@ struct Qwen4ExpCore::Impl {
             } else {
                 try {
                     taken = accept(request, run_tokens, records, false,
-                                   Draws{.logits = &logits, .column = std::size_t(starts[j])});
+                                   greedy_fast
+                                       ? Draws{}
+                                       : Draws{.logits = &logits,
+                                               .column = std::size_t(starts[j])});
                 } catch (...) {
                     fail(request, std::current_exception());
                     failed[j] = 1;
@@ -3604,8 +3765,9 @@ struct Qwen4ExpCore::Impl {
         if (n < 2 || first_target == 0 || first_target >= n || n > max_context) {
             throw std::invalid_argument("score: invalid token window");
         }
-        // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
-        const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
+        // Logits for position p predict token p + 1; the executor keeps up to max_logit_rows().
+        const std::uint32_t chunk =
+            std::min<std::uint32_t>(executor.options().prefill_chunk, executor.max_logit_rows());
         executor.reset(0);
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);

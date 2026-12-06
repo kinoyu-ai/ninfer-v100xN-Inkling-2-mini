@@ -113,7 +113,7 @@ struct VectorJob {
     const void* activation = nullptr;
     VectorOutput out;
 };
-inline constexpr int kMaxVectorJobs = 4;
+inline constexpr int kMaxVectorJobs = 5;
 
 // vector_product for up to kMaxVectorJobs weights of one block type, K and row size in one launch,
 // each with its own activation and output (the products of one layer's input).
@@ -121,11 +121,13 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
                      std::span<const VectorJob> products, int columns, cudaStream_t stream);
 
 // out[r, c] = act(gate_r . x_c) * (up_r . x_c) where gate row r and up row r are rows r and
-// rows + r of one parent of this type.
+// rows + r of one parent of this type, or row r of `weight` and row r of `up_weight` when
+// `up_weight` is non-null.
 void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                    const void* activation, int columns, __nv_bfloat16* out,
                    std::int64_t out_column_stride, cudaStream_t stream,
-                   GateActivation gate_activation = GateActivation::Silu);
+                   GateActivation gate_activation = GateActivation::Silu,
+                   const void* up_weight = nullptr);
 
 // Activation for the matrix kernel, laid out for the type's scale/sum schedule. Types that share a
 // schedule share an activation, see matrix_activation_layout().

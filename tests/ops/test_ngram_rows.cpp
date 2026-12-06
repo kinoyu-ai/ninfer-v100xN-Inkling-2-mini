@@ -153,6 +153,53 @@ int run_q8_0(int heads, int tokens) {
     return failures;
 }
 
+int run_q5_1(int heads, int tokens, std::uint32_t seed) {
+    const int rows      = heads * tokens;
+    const int row_bytes = static_cast<int>(ops::ngram_row_bytes(ops::NgramRowFormat::Q5_1, kWidth));
+    if (row_bytes != kWidth / 32 * 24) return 1;
+    std::vector<std::uint8_t> staged(static_cast<std::size_t>(rows) * row_bytes);
+    std::vector<double> expected(static_cast<std::size_t>(rows) * kWidth);
+    std::mt19937 random(seed);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < kWidth / 32; ++b) {
+            std::uint8_t* block = staged.data() + static_cast<std::size_t>(r) * row_bytes + b * 24;
+            const std::uint16_t d = static_cast<std::uint16_t>(
+                ((random() & 1) << 15) | ((2 + random() % 14) << 10) | (random() & 0x3ff));
+            const std::uint16_t m = static_cast<std::uint16_t>(
+                ((random() & 1) << 15) | ((2 + random() % 14) << 10) | (random() & 0x3ff));
+            const std::uint32_t qh = random();
+            block[0] = static_cast<std::uint8_t>(d & 0xff);
+            block[1] = static_cast<std::uint8_t>(d >> 8);
+            block[2] = static_cast<std::uint8_t>(m & 0xff);
+            block[3] = static_cast<std::uint8_t>(m >> 8);
+            block[4] = static_cast<std::uint8_t>(qh & 0xff);
+            block[5] = static_cast<std::uint8_t>((qh >> 8) & 0xff);
+            block[6] = static_cast<std::uint8_t>((qh >> 16) & 0xff);
+            block[7] = static_cast<std::uint8_t>((qh >> 24) & 0xff);
+            for (int i = 0; i < 16; ++i) { block[8 + i] = static_cast<std::uint8_t>(random()); }
+            const double df = decode_fp16(d);
+            const double mf = decode_fp16(m);
+            for (int i = 0; i < 32; ++i) {
+                const int lo   = i < 16 ? (block[8 + i] & 0xf) : (block[8 + i - 16] >> 4);
+                const int hi   = static_cast<int>((qh >> i) & 1u) << 4;
+                const int code = lo | hi;
+                expected[static_cast<std::size_t>(r) * kWidth + b * 32 + i] = df * code + mf;
+            }
+        }
+    }
+    GuardedDeviceBuffer d_rows(staged.size()), d_out(expected.size() * 2);
+    d_rows.copy_from_host(staged.data(), staged.size());
+    Tensor t_rows(d_rows.data(), DType::U8, {row_bytes, rows});
+    Tensor t_out(d_out.data(), DType::BF16, {heads * kWidth, tokens});
+    ops::ngram_embed_rows(t_rows, ops::NgramRowFormat::Q5_1, heads, t_out, nullptr);
+    cuda_synchronize();
+    int failures = verify_pointwise("ngram q5_1 rows", from_device_bf16(d_out.data(), expected.size()),
+                                    expected, {1.0e-30, 4.0e-3});
+    failures += d_rows.verify_guards("ngram q5_1 rows input");
+    failures += d_out.verify_guards("ngram q5_1 rows output");
+    return failures;
+}
+
 int run_bf16(int heads, int tokens, std::uint32_t seed) {
     const int rows = heads * tokens;
     std::vector<std::uint16_t> staged(static_cast<std::size_t>(rows) * kWidth);
@@ -217,6 +264,8 @@ int main() {
         failures += run_iq4nl(16, 29, 6301u + seed);
         failures += run_q8_0(16, 1);
         failures += run_q8_0(16, 29);
+        failures += run_q5_1(16, 1, 6400u + seed);
+        failures += run_q5_1(16, 29, 6401u + seed);
         failures += run_bf16(16, 1, 6200u + seed);
         failures += run_bf16(16, 17, 6201u + seed);
     }

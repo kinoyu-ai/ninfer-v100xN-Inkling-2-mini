@@ -39,6 +39,7 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
 [[nodiscard]] bool rmsnorm_quantize_supported(const Tensor& weight, bool unit_offset, bool gated);
 void rmsnorm_quantize(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                       const Tensor* z, Tensor& out, void* vector_input, std::int32_t k,
-                      cudaStream_t stream, bool transposed = false);
+                      cudaStream_t stream, bool transposed = false, bool sigmoid_gate = false,
+                      const std::int32_t* input_columns = nullptr);
 
 } // namespace ninfer::ops

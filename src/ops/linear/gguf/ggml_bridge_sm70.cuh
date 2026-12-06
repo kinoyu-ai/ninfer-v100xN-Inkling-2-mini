@@ -53,6 +53,27 @@ __device__ __forceinline__ unsigned half2_word(float lo, float hi) {
     return *reinterpret_cast<const unsigned*>(&pair);
 }
 
+// Loads 32 bytes from a 2-byte-aligned address into eight 32-bit words without reading outside
+// [p, p + 32): 8 aligned loads when 4-byte aligned, 9 loads + funnel shifts otherwise.
+__device__ __forceinline__ void load_32b_a2(const std::uint8_t* p, std::uint32_t (&out)[8]) {
+    if ((reinterpret_cast<std::uintptr_t>(p) & 3u) == 0u) {
+        const auto* w = reinterpret_cast<const std::uint32_t*>(p);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { out[i] = w[i]; }
+    } else {
+        const std::uint32_t lo = *reinterpret_cast<const std::uint16_t*>(p);
+        const auto* w          = reinterpret_cast<const std::uint32_t*>(p + 2);
+        std::uint32_t mid[7];
+#pragma unroll
+        for (int i = 0; i < 7; ++i) { mid[i] = w[i]; }
+        const std::uint32_t hi = *reinterpret_cast<const std::uint16_t*>(p + 30);
+        out[0]                 = lo | (mid[0] << 16);
+#pragma unroll
+        for (int i = 1; i < 7; ++i) { out[i] = __funnelshift_rc(mid[i - 1], mid[i], 16); }
+        out[7] = (mid[6] >> 16) | (hi << 16);
+    }
+}
+
 // Device code exists only in the sm_70 image; other architectures carry an empty body.
 template <ggml_type type, int J>
 __launch_bounds__(32 * kWarps) __global__
@@ -113,27 +134,120 @@ __launch_bounds__(32 * kWarps) __global__
         }
         __syncthreads();
         if (!active) { continue; }
-        const int end = min(slices, (step + 1) * kSlices);
-        for (int s = step * kSlices; s < end; ++s) {
-            vec::Slice d;
-            D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock, table,
-                      d);
-            unsigned a[8][2];
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            // Each kStep = 128 covers one 4-slice half of a 256-value Q5_K block: load dm and qh
+            // once per step and ql once per 2-slice pair instead of reloading them on every slice.
+            const std::uint8_t* blk = weight + std::int64_t(step >> 1) * D::kBlockBytes;
+            const int half          = step & 1;
+            const float2 dm         = __half22float2(*reinterpret_cast<const half2*>(blk));
+            const uint4* qh         = reinterpret_cast<const uint4*>(blk + 16);
+            const uint4 h0 = qh[0], h1 = qh[1];
+            const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                a[e][0] = half2_word(vec::slice_value<type>(d, e, 0),
-                                     vec::slice_value<type>(d, e, 1));
-                a[e][1] = half2_word(vec::slice_value<type>(d, e, 2),
-                                     vec::slice_value<type>(d, e, 3));
+            for (int p = 0; p < 2; ++p) {
+                const uint4* ql = reinterpret_cast<const uint4*>(blk + 48 + 32 * (2 * half + p));
+                const uint4 l0 = ql[0], l1 = ql[1];
+                const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int u     = 4 * half + 2 * p + sub;
+                    const int shift = 4 * sub;
+                    int sc, m;
+                    vec::scale_min_k4(blk + 4, u, sc, m);
+                    const float f0 = dm.x * float(sc);
+                    const float f1 = dm.y * float(m);
+                    unsigned a[8][2];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const std::uint32_t w = ((lv[e] >> shift) & 0x0F0F0F0Fu) |
+                                                (((hv[e] >> u) << 4) & 0x10101010u);
+                        a[e][0] = half2_word(f0 * float(w & 0xFFu) - f1,
+                                             f0 * float((w >> 8) & 0xFFu) - f1);
+                        a[e][1] = half2_word(f0 * float((w >> 16) & 0xFFu) - f1,
+                                             f0 * float(w >> 24) - f1);
+                    }
+                    const __half* b = stage + column * kStride + (2 * p + sub) * 32;
+#pragma unroll
+                    for (int g = 0; g < J / 8; ++g) {
+                        if (g * 8 >= columns) { break; }
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const uint2 v =
+                                *reinterpret_cast<const uint2*>(b + g * 8 * kStride + 4 * e);
+                            mma884(acc[g], a[e][0], a[e][1], v.x, v.y);
+                        }
+                    }
+                }
             }
-            const __half* b = stage + column * kStride + (s - step * kSlices) * 32;
+        } else if constexpr (type == GGML_TYPE_Q6_K) {
+            // Each kStep = 128 covers one 4-slice half (h = step & 1) of a 256-value Q6_K block:
+            // load d, scales and qh once per half-block and each ql plane once for its two slices
+            // (q = 0, 2 and q = 1, 3) with aligned 32-bit loads.
+            const std::uint8_t* blk = weight + std::int64_t(step >> 1) * D::kBlockBytes;
+            const int half          = step & 1;
+            const float d           = vec::half_at(blk + 208);
+            const auto* sc          = reinterpret_cast<const std::int8_t*>(blk + 192 + 8 * half);
+            std::uint32_t hv[8];
+            load_32b_a2(blk + 128 + 32 * half, hv);
 #pragma unroll
-            for (int g = 0; g < J / 8; ++g) {
-                if (g * 8 >= columns) { break; }
+            for (int p = 0; p < 2; ++p) {
+                std::uint32_t lv[8];
+                load_32b_a2(blk + 64 * half + 32 * p, lv);
+#pragma unroll
+                for (int hi_half = 0; hi_half < 2; ++hi_half) {
+                    const int q        = p + 2 * hi_half;
+                    const int lo_shift = 4 * hi_half;
+                    const int hi_shift = 2 * q;
+                    const float f0     = d * float(sc[2 * q]);
+                    const float f1     = d * float(sc[2 * q + 1]);
+                    unsigned a[8][2];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float f         = e < 4 ? f0 : f1;
+                        const std::uint32_t v = ((lv[e] >> lo_shift) & 0x0F0F0F0Fu) |
+                                                (((hv[e] >> hi_shift) << 4) & 0x30303030u);
+                        a[e][0] = half2_word(f * float(int(v & 0xFFu) - 32),
+                                             f * float(int((v >> 8) & 0xFFu) - 32));
+                        a[e][1] = half2_word(f * float(int((v >> 16) & 0xFFu) - 32),
+                                             f * float(int(v >> 24) - 32));
+                    }
+                    const __half* b = stage + column * kStride + q * 32;
+#pragma unroll
+                    for (int g = 0; g < J / 8; ++g) {
+                        if (g * 8 >= columns) { break; }
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const uint2 v =
+                                *reinterpret_cast<const uint2*>(b + g * 8 * kStride + 4 * e);
+                            mma884(acc[g], a[e][0], a[e][1], v.x, v.y);
+                        }
+                    }
+                }
+            }
+        } else {
+            const int end = min(slices, (step + 1) * kSlices);
+            for (int s = step * kSlices; s < end; ++s) {
+                vec::Slice d;
+                D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock,
+                          table, d);
+                unsigned a[8][2];
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    const uint2 v = *reinterpret_cast<const uint2*>(b + g * 8 * kStride + 4 * e);
-                    mma884(acc[g], a[e][0], a[e][1], v.x, v.y);
+                    a[e][0] = half2_word(vec::slice_value<type>(d, e, 0),
+                                         vec::slice_value<type>(d, e, 1));
+                    a[e][1] = half2_word(vec::slice_value<type>(d, e, 2),
+                                         vec::slice_value<type>(d, e, 3));
+                }
+                const __half* b = stage + column * kStride + (s - step * kSlices) * 32;
+#pragma unroll
+                for (int g = 0; g < J / 8; ++g) {
+                    if (g * 8 >= columns) { break; }
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const uint2 v =
+                            *reinterpret_cast<const uint2*>(b + g * 8 * kStride + 4 * e);
+                        mma884(acc[g], a[e][0], a[e][1], v.x, v.y);
+                    }
                 }
             }
         }

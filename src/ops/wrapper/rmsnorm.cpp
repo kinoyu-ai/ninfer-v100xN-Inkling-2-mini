@@ -50,7 +50,7 @@ namespace {
 void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                   const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream,
                   void* vector_input = nullptr, std::int32_t vector_k = 0,
-                  bool transposed = false) {
+                  bool transposed = false, const std::int32_t* input_columns = nullptr) {
     if ((x.dtype != DType::BF16 && x.dtype != DType::FP32) || out.dtype != x.dtype ||
         (weight.dtype != DType::BF16 && weight.dtype != DType::FP32) ||
         (z != nullptr && (x.dtype != DType::BF16 || z->dtype != DType::BF16))) {
@@ -88,7 +88,7 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
     }
 
     detail::rmsnorm_launch(x, weight, eps, unit_offset, z, sigmoid_gate, out, stream,
-                           vector_input, vector_k, transposed);
+                           vector_input, vector_k, transposed, input_columns);
 }
 
 } // namespace
@@ -105,12 +105,13 @@ bool rmsnorm_quantize_supported(const Tensor& weight, bool unit_offset, bool gat
 
 void rmsnorm_quantize(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                       const Tensor* z, Tensor& out, void* vector_input, std::int32_t k,
-                      cudaStream_t stream, bool transposed) {
+                      cudaStream_t stream, bool transposed, bool sigmoid_gate,
+                      const std::int32_t* input_columns) {
     if (vector_input == nullptr) {
         throw std::invalid_argument("rmsnorm_quantize: the q8 activation must be non-null");
     }
-    rmsnorm_impl(x, weight, eps, z == nullptr && unit_offset, z, false, out, stream, vector_input,
-                 k, transposed);
+    rmsnorm_impl(x, weight, eps, z == nullptr && unit_offset, z, z != nullptr && sigmoid_gate, out,
+                 stream, vector_input, k, transposed, input_columns);
 }
 
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, GateActivation gate,

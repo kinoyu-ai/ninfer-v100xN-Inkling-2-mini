@@ -21,12 +21,14 @@
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <mma.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -54,6 +56,12 @@ constexpr int kTensorMinTokens = 80;
 // A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
 // query's last CTA selects 512 of those, where one CTA read every block four to six times.
 constexpr int kPartBlocks = 4096;
+// Bound prompt selection workspace (capacity * slice * 4 B): at 1M context (262,145 blocks), 64
+// queries take 64 MiB instead of 1 GiB for 1,024 queries, with zero accuracy change.
+constexpr int kSelectSlice    = 64;
+constexpr int kVoltaMinTokens = 16;
+constexpr int kVoltaTokens    = 16;
+constexpr int kVoltaBlocks    = 64;
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -114,11 +122,11 @@ __device__ void norm_rope_row(float* values, DirectWeight weight, float eps, boo
 // One 128-thread CTA per block completing in the call: mean of its four raw keys (from the tail
 // or the projection), norm, rope at the block's first position. The grid covers every block a call
 // of `tokens` can complete; a CTA past the call's completed blocks has nothing to do.
-template <bool Yarn>
+template <bool Yarn, typename PooledT>
 __global__ void __launch_bounds__(kHeadDim)
     qsa_pool_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
                     int tokens, DirectWeight key_norm, float eps, bool unit_offset,
-                    const float* __restrict__ tail, int capacity, float* __restrict__ pooled,
+                    const float* __restrict__ tail, int capacity, PooledT* __restrict__ pooled,
                     const QsaRope rope) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
@@ -139,7 +147,11 @@ __global__ void __launch_bounds__(kHeadDim)
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
-    pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
+    if constexpr (std::is_same_v<PooledT, __half>) {
+        pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = __float2half_rn(row[d]);
+    } else {
+        pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
+    }
 }
 
 // The raw keys of the incomplete block after the call, at slot position mod 4. Positions of that
@@ -166,20 +178,26 @@ __device__ __forceinline__ unsigned order_key(float value) {
 
 // One query preparation per token, shared by every block tile. Keep the original FP32
 // normalization/reduction and angle boundaries; only its materialization location changes.
-template <bool Yarn>
+template <bool Yarn, typename QueryT>
 __global__ void __launch_bounds__(kThreads)
-    qsa_query_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
-                     float eps, bool unit_offset, float* queries, const QsaRope rope) {
+    qsa_query_kernel(const __nv_bfloat16* projection, const int* first, int token_offset,
+                     DirectWeight query_norm, float eps, bool unit_offset, QueryT* queries,
+                     const QsaRope rope, unsigned* __restrict__ done) {
     __shared__ float row[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int tid = threadIdx.x, head = tid / kHeadDim, lane = tid % kHeadDim;
-    const int t = blockIdx.x, position = *first + t;
+    const int t = blockIdx.x, position = *first + token_offset + t;
+    if (done != nullptr && tid == 0) done[t] = 0;
     if ((position + 1) / kBlock <= kTopBlocks) { return; }
     row[tid] = __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
     __syncthreads();
     norm_rope_row<Yarn>(row + head * kHeadDim, query_norm, eps, unit_offset, position, lane,
                         reduce[head], rope);
-    queries[static_cast<std::int64_t>(t) * kHeads * kHeadDim + tid] = row[tid];
+    if constexpr (std::is_same_v<QueryT, __half>) {
+        queries[static_cast<std::int64_t>(t) * kHeads * kHeadDim + tid] = __float2half_rn(row[tid]);
+    } else {
+        queries[static_cast<std::int64_t>(t) * kHeads * kHeadDim + tid] = row[tid];
+    }
 }
 
 // Prompt scoring tiles: a 256-thread CTA scores Tok tokens (4 Tok query rows, one per head) against
@@ -192,14 +210,14 @@ __global__ void __launch_bounds__(kThreads)
 // TF32 on their tensor cores, which need three products for FP32 accuracy: at 512 tokens and 32768
 // blocks the wide tile took 0.28-0.35 of the time of the earlier 3xTF32 MMA route on the RTX 3090,
 // 4090, 5090 and 5060 Ti, and 0.33-0.42 of its FMA form on the 2080 Ti and V100.
-template <int Tok>
+template <int Tok, typename PooledT>
 __global__ void __launch_bounds__(kTileThreads, 2)
     qsa_tile_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
-                          const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                          int tokens, int capacity) {
+                          int token_offset, const PooledT* __restrict__ pooled,
+                          unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
     constexpr int kTokensPerThread = Tok / 16;
     constexpr int kRows            = Tok * kHeads;
-    constexpr int kParts           = kStageDims / 4;          // float4 loads per row and stage
+    constexpr int kParts           = kStageDims / 4;          // 4-elem loads per row and stage
     constexpr int kLines           = kTileThreads / kParts;   // rows one pass of loads covers
     constexpr int kQueryLoads      = kRows / kLines;
     constexpr int kKeyLoads        = kTileBlocks / kLines;
@@ -211,7 +229,7 @@ __global__ void __launch_bounds__(kTileThreads, 2)
     __shared__ __align__(16) float key_tile[2][kStageDims][kTileBlocks + 4];
     const int tid = threadIdx.x;
     const int t0 = blockIdx.x * Tok, b0 = blockIdx.y * kTileBlocks;
-    const int start  = *first;
+    const int start  = *first + token_offset;
     const int blocks = min((start + min(t0 + Tok, tokens)) / kBlock, capacity);
     if (blocks <= kTopBlocks || b0 >= blocks) { return; }
     const int part = tid % kParts, line = tid / kParts;
@@ -227,13 +245,14 @@ __global__ void __launch_bounds__(kTileThreads, 2)
                            queries + (static_cast<std::int64_t>(t0) * kHeads + row) * kHeadDim) +
                        part;
     }
-    const float4* key_src[kKeyLoads];
+    using KeyVec = std::conditional_t<std::is_same_v<PooledT, __half>, uint2, float4>;
+    const KeyVec* key_src[kKeyLoads];
     bool key_ok[kKeyLoads];
 #pragma unroll
     for (int l = 0; l < kKeyLoads; ++l) {
         const int row = line + kLines * l;
         key_ok[l]     = b0 + row < blocks;
-        key_src[l]    = reinterpret_cast<const float4*>(
+        key_src[l]    = reinterpret_cast<const KeyVec*>(
                          pooled + static_cast<std::int64_t>(b0 + row) * kHeadDim) +
                      part;
     }
@@ -245,7 +264,18 @@ __global__ void __launch_bounds__(kTileThreads, 2)
         }
 #pragma unroll
         for (int l = 0; l < kKeyLoads; ++l) {
-            key_v[l] = key_ok[l] ? key_src[l][kParts * stage] : zero;
+            if (!key_ok[l]) {
+                key_v[l] = zero;
+            } else if constexpr (std::is_same_v<PooledT, __half>) {
+                const uint2 raw  = key_src[l][kParts * stage];
+                const __half2 h0 = *reinterpret_cast<const __half2*>(&raw.x);
+                const __half2 h1 = *reinterpret_cast<const __half2*>(&raw.y);
+                const float2 f0  = __half22float2(h0);
+                const float2 f1  = __half22float2(h1);
+                key_v[l]         = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                key_v[l] = key_src[l][kParts * stage];
+            }
         }
     };
     const auto put = [&](int buffer) {
@@ -347,12 +377,103 @@ __global__ void __launch_bounds__(kTileThreads, 2)
 // 32 (warp >> 1) to 32 (warp >> 1) + 31; MMA k index c is dim 2c of the step's eight and c + 4 dim
 // 2c + 1, for queries and keys alike. Only an sm_80 image runs it (tensor_scoring_here); the other
 // images hold a trap in its place.
+// Volta FP16 Tensor Core prompt tile: 16 tokens (64 query rows) x 64 blocks per 256-thread CTA
+// using wmma m16n16k16 FP16->FP32 accumulators (125 TFLOPS vs 15.7 TFLOPS FP32 FMA on V100).
+__global__ void __launch_bounds__(kTileThreads, 2)
+    qsa_volta_wmma_score_kernel(const __half* __restrict__ queries, const int* __restrict__ first,
+                                int token_offset, const __half* __restrict__ pooled,
+                                unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
+    namespace wmma = nvcuda::wmma;
+    constexpr int kQRows      = kVoltaTokens * kHeads; // 64
+    constexpr int kSmemStride = kHeadDim + 8;          // 136 halfs (16-byte aligned, bank-free)
+    constexpr int kCStride    = kVoltaBlocks + 4;      // 68 floats
+    union Smem {
+        struct {
+            __align__(16) std::uint16_t q[kQRows][kSmemStride];
+            __align__(16) std::uint16_t k[kVoltaBlocks][kSmemStride];
+        } qk;
+        __align__(16) float c[kQRows][kCStride];
+    };
+    __shared__ Smem smem;
+    const int tid   = threadIdx.x;
+    const int t0    = blockIdx.x * kVoltaTokens;
+    const int b0    = blockIdx.y * kVoltaBlocks;
+    const int start = *first + token_offset;
+    const int blocks = min((start + min(t0 + kVoltaTokens, tokens)) / kBlock, capacity);
+    if (blocks <= kTopBlocks || b0 >= blocks) { return; }
+
+    // Load 64x128 FP16 Q and 64x128 FP16 K using 16-byte uint4 vectorized loads (8 halfs/load).
+    const int line   = tid >> 4; // 0..15
+    const int seg    = tid & 15; // 0..15 -> col = seg * 8
+    const int col    = seg * 8;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int row = line + 16 * l;
+        const int tok = t0 + (row >> 2);
+        const bool ok = tok < tokens && (start + tok + 1) / kBlock > kTopBlocks;
+        *reinterpret_cast<uint4*>(&smem.qk.q[row][col]) =
+            ok ? *reinterpret_cast<const uint4*>(
+                     queries + (static_cast<std::int64_t>(t0) * kHeads + row) * kHeadDim + col)
+               : zero;
+        const int blk  = b0 + row;
+        const bool kok = blk < blocks;
+        *reinterpret_cast<uint4*>(&smem.qk.k[row][col]) =
+            kok ? *reinterpret_cast<const uint4*>(
+                      pooled + static_cast<std::int64_t>(blk) * kHeadDim + col)
+                : zero;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int wm   = warp & 1; // 0..1 -> M = wm*32 + {0, 16}
+    const int wn   = warp >> 1; // 0..3 -> N = wn*16
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2];
+    wmma::fill_fragment(c_frag[0], 0.0f);
+    wmma::fill_fragment(c_frag[1], 0.0f);
+#pragma unroll
+    for (int k0 = 0; k0 < kHeadDim; k0 += 16) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
+        wmma::load_matrix_sync(b_frag, reinterpret_cast<const __half*>(&smem.qk.k[wn * 16][k0]),
+                               kSmemStride);
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+        wmma::load_matrix_sync(a0, reinterpret_cast<const __half*>(&smem.qk.q[wm * 32][k0]),
+                               kSmemStride);
+        wmma::mma_sync(c_frag[0], a0, b_frag, c_frag[0]);
+        wmma::load_matrix_sync(a1, reinterpret_cast<const __half*>(&smem.qk.q[wm * 32 + 16][k0]),
+                               kSmemStride);
+        wmma::mma_sync(c_frag[1], a1, b_frag, c_frag[1]);
+    }
+    __syncthreads();
+    wmma::store_matrix_sync(&smem.c[wm * 32][wn * 16], c_frag[0], kCStride, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.c[wm * 32 + 16][wn * 16], c_frag[1], kCStride,
+                            wmma::mem_row_major);
+    __syncthreads();
+
+    const int lt_base = tid >> 6; // 0..3
+    const int j       = tid & 63; // 0..63
+    const int b       = b0 + j;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int lt      = lt_base + 4 * p;
+        const int t       = t0 + lt;
+        const int visible = min((start + t + 1) / kBlock, capacity);
+        if (t < tokens && visible > kTopBlocks && b < visible) {
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kHeads; ++h) score += fmaxf(smem.c[4 * lt + h][j], 0.0f);
+            keys_workspace[static_cast<std::int64_t>(t) * capacity + b] = order_key(score);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kTileThreads, 1)
     qsa_tensor_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
-                            const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                            int tokens, int capacity) {
+                            int token_offset, const float* __restrict__ pooled,
+                            unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 800
-    (void)queries, (void)first, (void)pooled, (void)keys_workspace, (void)tokens, (void)capacity;
+    (void)queries, (void)first, (void)token_offset, (void)pooled, (void)keys_workspace,
+        (void)tokens, (void)capacity;
     __trap();
 #else
     namespace wmma = nvcuda::wmma;
@@ -361,7 +482,7 @@ __global__ void __launch_bounds__(kTileThreads, 1)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int wm = warp & 1, wn = warp >> 1;
     const int t0 = blockIdx.x * kTensorTokens, b0 = blockIdx.y * kTensorBlocks;
-    const int start  = *first;
+    const int start  = *first + token_offset;
     const int blocks = min((start + min(t0 + kTensorTokens, tokens)) / kBlock, capacity);
     if (blocks <= kTopBlocks || b0 >= blocks) { return; }
     const float* query_base[2];
@@ -480,18 +601,18 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 
 // The scores of blocks [64 x, 64 x + 64) for query y (the 1/sqrt(128) scale does not change the
 // order), as orderable keys. A query that sees at most 512 blocks needs none.
-template <bool Yarn>
+template <bool Yarn, typename PooledT>
 __global__ void __launch_bounds__(kThreads)
     qsa_score_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
-                     DirectWeight query_norm, float eps, bool unit_offset,
-                     const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
+                     int token_offset, DirectWeight query_norm, float eps, bool unit_offset,
+                     const PooledT* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
                      int capacity, const QsaRope rope, unsigned* __restrict__ done) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
     // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
     if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
-    const int position = *first + t;
+    const int position = *first + token_offset + t;
     const int blocks   = min((position + 1) / kBlock, capacity);
     const int b0       = blockIdx.x * kScoreBlocks;
     if (blocks <= kTopBlocks || b0 >= blocks) { return; }
@@ -540,8 +661,19 @@ __global__ void __launch_bounds__(kThreads)
         q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
     }
     for (int b = b0 + warp; b < min(b0 + kScoreBlocks, blocks); b += kThreads / 32) {
-        const float4 k = reinterpret_cast<const float4*>(pooled + static_cast<std::int64_t>(b) *
-                                                                      kHeadDim)[warp_lane];
+        float4 k;
+        if constexpr (std::is_same_v<PooledT, __half>) {
+            const uint2 raw  = reinterpret_cast<const uint2*>(
+                pooled + static_cast<std::int64_t>(b) * kHeadDim)[warp_lane];
+            const __half2 h0 = *reinterpret_cast<const __half2*>(&raw.x);
+            const __half2 h1 = *reinterpret_cast<const __half2*>(&raw.y);
+            const float2 f0  = __half22float2(h0);
+            const float2 f1  = __half22float2(h1);
+            k                = make_float4(f0.x, f0.y, f1.x, f1.y);
+        } else {
+            k = reinterpret_cast<const float4*>(
+                pooled + static_cast<std::int64_t>(b) * kHeadDim)[warp_lane];
+        }
         float score    = 0.0f;
 #pragma unroll
         for (int h = 0; h < kHeads; ++h) {
@@ -551,6 +683,115 @@ __global__ void __launch_bounds__(kThreads)
             score += fmaxf(dot, 0.0f);
         }
         if (warp_lane == 0) keys[b] = order_key(score);
+    }
+}
+
+// Multi-token persistent block-strided scorer for small decode/verify calls (1..8 tokens): caps
+// grid.x at kMaxScoreCtas so large capacities (e.g. 512K) never dispatch tens of thousands of
+// empty CTAs at short contexts, and loads each pooled block once across all tokens at long context.
+constexpr int kMultiScoreMaxTokens = 8;
+constexpr int kMaxScoreCtas        = 160;
+
+template <bool Yarn, typename PooledT>
+__global__ void __launch_bounds__(kThreads)
+    qsa_score_multi_kernel(const __nv_bfloat16* __restrict__ projection,
+                           const int* __restrict__ first, int token_offset, int tokens,
+                           DirectWeight query_norm, float eps, bool unit_offset,
+                           const PooledT* __restrict__ pooled,
+                           unsigned* __restrict__ keys_workspace, int capacity, const QsaRope rope,
+                           unsigned* __restrict__ done) {
+    const int tid = threadIdx.x;
+    if (done != nullptr && blockIdx.x == 0 && tid < tokens) { done[tid] = 0; }
+    const int first_pos  = *first + token_offset;
+    const int max_blocks = min((first_pos + tokens) / kBlock, capacity);
+    if (max_blocks <= kTopBlocks || static_cast<int>(blockIdx.x) * kScoreBlocks >= max_blocks) {
+        return;
+    }
+    __shared__ __align__(16) float queries[kMultiScoreMaxTokens][kHeads * kHeadDim];
+    __shared__ float reduce[kHeads][4];
+    __shared__ int blocks_of[kMultiScoreMaxTokens];
+    if (tid < tokens) {
+        blocks_of[tid] = min((first_pos + tid + 1) / kBlock, capacity);
+    }
+    __syncthreads();
+
+    const int head = tid / kHeadDim, lane = tid % kHeadDim;
+    for (int t = 0; t < tokens; ++t) {
+        if (blocks_of[t] <= kTopBlocks) { continue; }
+        const int position = first_pos + t;
+        float* qrow        = queries[t];
+        qrow[tid] =
+            __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
+        __syncthreads();
+        float* row    = qrow + head * kHeadDim;
+        const float x = row[lane];
+        float square  = x * x;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            square += __shfl_xor_sync(0xffffffffu, square, offset);
+        }
+        if ((lane & 31) == 0) { reduce[head][lane >> 5] = square; }
+        __syncthreads();
+        const float total =
+            reduce[head][0] + reduce[head][1] + reduce[head][2] + reduce[head][3];
+        const float normed =
+            x * rsqrtf(total / kHeadDim + eps) * ((unit_offset ? 1.0f : 0.0f) + query_norm[lane]);
+        __syncthreads();
+        row[lane] = normed;
+        __syncthreads();
+        if (lane < kRotaryPairs) {
+            float sine, cosine;
+            if constexpr (Yarn) {
+                yarn_sincos(rope, lane, position, &sine, &cosine);
+            } else {
+                const float angle = static_cast<float>(position) * rope_frequency(lane);
+                sincosf(angle, &sine, &cosine);
+            }
+            const float x1           = row[lane], x2 = row[lane + kRotaryPairs];
+            row[lane]                = x1 * cosine - x2 * sine;
+            row[lane + kRotaryPairs] = x2 * cosine + x1 * sine;
+        }
+        __syncthreads();
+    }
+
+    const int warp = tid >> 5, warp_lane = tid & 31;
+    for (int b0 = static_cast<int>(blockIdx.x) * kScoreBlocks; b0 < max_blocks;
+         b0 += static_cast<int>(gridDim.x) * kScoreBlocks) {
+        const int b_end = min(b0 + kScoreBlocks, max_blocks);
+        for (int b = b0 + warp; b < b_end; b += kThreads / 32) {
+            float4 k;
+            if constexpr (std::is_same_v<PooledT, __half>) {
+                const uint2 raw  = reinterpret_cast<const uint2*>(
+                    pooled + static_cast<std::int64_t>(b) * kHeadDim)[warp_lane];
+                const __half2 h0 = *reinterpret_cast<const __half2*>(&raw.x);
+                const __half2 h1 = *reinterpret_cast<const __half2*>(&raw.y);
+                const float2 f0  = __half22float2(h0);
+                const float2 f1  = __half22float2(h1);
+                k                = make_float4(f0.x, f0.y, f1.x, f1.y);
+            } else {
+                k = reinterpret_cast<const float4*>(
+                    pooled + static_cast<std::int64_t>(b) * kHeadDim)[warp_lane];
+            }
+            for (int t = 0; t < tokens; ++t) {
+                const int blocks_t = blocks_of[t];
+                if (blocks_t <= kTopBlocks || b >= blocks_t) { continue; }
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) {
+                    const float4 q =
+                        reinterpret_cast<const float4*>(queries[t] + h * kHeadDim)[warp_lane];
+                    float dot = q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w;
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+                    }
+                    score += fmaxf(dot, 0.0f);
+                }
+                if (warp_lane == 0) {
+                    keys_workspace[static_cast<std::int64_t>(t) * capacity + b] = order_key(score);
+                }
+            }
+        }
     }
 }
 
@@ -577,11 +818,12 @@ __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, in
 }
 
 __global__ void __launch_bounds__(kThreads)
-    qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
-                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
+    qsa_select_kernel(const int* __restrict__ first, int token_offset,
+                      const unsigned* __restrict__ keys_workspace, int capacity,
+                      int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
     const int t      = blockIdx.x;
-    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int blocks = min((*first + token_offset + t + 1) / kBlock, capacity);
     select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
                selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
 }
@@ -593,14 +835,14 @@ __global__ void __launch_bounds__(kThreads)
 // candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
 // selected whole by its first CTA.
 __global__ void __launch_bounds__(kThreads)
-    qsa_split_select_kernel(const int* __restrict__ first,
+    qsa_split_select_kernel(const int* __restrict__ first, int token_offset,
                             const unsigned* __restrict__ keys_workspace, int capacity,
                             int* candidates, unsigned* __restrict__ done,
                             int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
     __shared__ bool last;
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
-    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int blocks = min((*first + token_offset + t + 1) / kBlock, capacity);
     const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
@@ -677,14 +919,15 @@ void require_norm(const Tensor* norm, const char* message) {
 }
 
 void require_pooled(const Tensor& pooled) {
-    require(pooled.dtype == DType::FP32 && pooled.is_contiguous() && pooled.data != nullptr &&
-                pooled.ne[0] == kHeadDim && pooled.ne[1] > 0 && pooled.ne[2] == 1,
-            "pooled must be contiguous FP32 [128, capacity]");
+    require((pooled.dtype == DType::FP32 || pooled.dtype == DType::FP16) && pooled.is_contiguous() &&
+                pooled.data != nullptr && pooled.ne[0] == kHeadDim && pooled.ne[1] > 0 &&
+                pooled.ne[2] == 1,
+            "pooled must be contiguous FP32 or FP16 [128, capacity]");
 }
 
 // Scoring routes. The per-token scalar kernel prepares its query in every CTA and reads the keys
 // once per token; the tiles read them once per 16 or 32 tokens after one query kernel.
-enum class ScoreRoute : std::uint8_t { Scalar, Narrow, Wide, Tensor };
+enum class ScoreRoute : std::uint8_t { Scalar, Narrow, Wide, Tensor, VoltaWmma };
 
 // Whether the current device is an A100-class part (compute capability 8.0) running this binary's
 // sm_80 code, whose TF32 tensor cores outrun its FP32 FMA (qsa_tensor_score_kernel).
@@ -696,15 +939,18 @@ bool tensor_scoring_here() {
 // The route of `tokens` queries over `capacity` blocks. The grid is sized by the capacity (a graph
 // replays it at any position), so the choice is too. Wide tiles halve the key reads of narrow ones
 // and win once their CTAs fill the SMs; narrow tiles keep more CTAs at work below that. The A100's
-// tensor tile wins at half a wave of its CTAs. Measured on the cards of the score kernels' comments
-// at 1-2048 tokens and 700-114688 blocks, full and 525-block contexts.
-ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity) {
+// tensor tile wins at half a wave of its CTAs. Volta FP16 pooled keys use wmma m16n16k16 tensor
+// cores from kVoltaMinTokens queries up.
+ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity, bool fp16_pooled) {
+    if (fp16_pooled && current_device_tier() == DeviceTier::Volta && tokens >= kVoltaMinTokens) {
+        return ScoreRoute::VoltaWmma;
+    }
     const std::int64_t multiprocessors = detail::current_device_multiprocessors(82);
     const auto tiles = [&](int tile_tokens, int tile_blocks) {
         return static_cast<std::int64_t>((tokens + tile_tokens - 1) / tile_tokens) *
                ((capacity + tile_blocks - 1) / tile_blocks);
     };
-    if (tensor_scoring_here()) {
+    if (!fp16_pooled && tensor_scoring_here()) {
         if (tokens < kTensorMinTokens) { return ScoreRoute::Scalar; }
         return 2 * tiles(kTensorTokens, kTensorBlocks) >= multiprocessors ? ScoreRoute::Tensor
                                                                           : ScoreRoute::Narrow;
@@ -752,11 +998,23 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
     // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
-    auto* const pool_kernel = rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>;
-    pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
-        direct_weight(*weights.key_norm), eps, weights.unit_offset,
-        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope);
+    if (pooled.dtype == DType::FP16) {
+        auto* const pool_kernel =
+            rope.scaled ? qsa_pool_kernel<true, __half> : qsa_pool_kernel<false, __half>;
+        pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+            direct_weight(*weights.key_norm), eps, weights.unit_offset,
+            static_cast<const float*>(tail.data), pooled.ne[1], static_cast<__half*>(pooled.data),
+            rope);
+    } else {
+        auto* const pool_kernel =
+            rope.scaled ? qsa_pool_kernel<true, float> : qsa_pool_kernel<false, float>;
+        pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+            direct_weight(*weights.key_norm), eps, weights.unit_offset,
+            static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data),
+            rope);
+    }
     CUDA_CHECK(cudaGetLastError());
     qsa_tail_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data),
                                                 first, tokens, static_cast<float*>(tail.data));
@@ -765,11 +1023,12 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 
 std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity) {
     require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
-    const auto layout_bytes = [capacity](std::int32_t n) {
+    const std::int32_t slice = std::min(tokens, kSelectSlice);
+    const auto layout_bytes  = [capacity](std::int32_t n) {
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::I32, {capacity, n});
-        // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
-        if (n >= kTileMinTokens && capacity > kTopBlocks) {
+        // The prepared queries of a tiled or Volta WMMA route.
+        if (n >= std::min(kTileMinTokens, kVoltaMinTokens) && capacity > kTopBlocks) {
             (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
         }
         // A split selection's candidates and finished parts.
@@ -779,8 +1038,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         }
         return layout.peak_bytes(1);
     };
-    // Any call of at most `tokens` queries: a split call of fewer may need more than `tokens`.
-    return std::max(layout_bytes(tokens), layout_bytes(std::min(tokens, kTileMinTokens - 1)));
+    // Any call of at most `tokens` queries: a split call of fewer may need more than `slice`.
+    return std::max(layout_bytes(slice), layout_bytes(std::min(slice, kTileMinTokens - 1)));
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
@@ -792,7 +1051,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
     require(eps > 0.0f, "eps must be positive");
     require_pooled(pooled);
-    const QsaRope rope = make_rope(yarn);
+    const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
     require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
                 selected.ne[0] == kTopBlocks && selected.ne[1] == tokens,
@@ -803,63 +1062,129 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     const std::int32_t capacity = pooled.ne[1];
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
-    auto scope                  = workspace.scope();
-    Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
-    const bool split            = split_selection(tokens, capacity);
-    Tensor candidates, done;
-    if (split) {
-        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
-        done       = workspace.alloc(DType::I32, {tokens});
-    }
-    if (capacity > kTopBlocks) {
-        const ScoreRoute route = score_route(tokens, capacity);
-        if (route == ScoreRoute::Scalar) {
-            const dim3 grid(static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
-                            static_cast<unsigned>(tokens));
-            auto* const score_kernel =
-                rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
-            score_kernel<<<grid, kThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(projection.data), first,
-                direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : nullptr);
-        } else {
-            Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
-            auto* const query_kernel =
-                rope.scaled ? qsa_query_kernel<true> : qsa_query_kernel<false>;
-            query_kernel<<<tokens, kThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(projection.data), first,
-                direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<float*>(queries.data), rope);
+    const bool fp16_pooled = pooled.dtype == DType::FP16;
+    const auto* proj_base  = static_cast<const __nv_bfloat16*>(projection.data);
+    auto* sel_base         = static_cast<int*>(selected.data);
+    auto* cnt_base         = static_cast<int*>(counts.data);
+    for (std::int32_t offset = 0; offset < tokens; offset += kSelectSlice) {
+        const std::int32_t n    = std::min(kSelectSlice, tokens - offset);
+        const auto* proj_slice  = proj_base + static_cast<std::int64_t>(offset) * kProjection;
+        auto* sel_slice         = sel_base + static_cast<std::int64_t>(offset) * kTopBlocks;
+        auto* cnt_slice         = cnt_base + offset;
+        auto scope              = workspace.scope();
+        Tensor keys             = workspace.alloc(DType::I32, {capacity, n});
+        const bool split        = split_selection(n, capacity);
+        Tensor candidates, done;
+        if (split) {
+            candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
+            done       = workspace.alloc(DType::I32, {n});
+        }
+        unsigned* done_p = split ? static_cast<unsigned*>(done.data) : nullptr;
+        if (capacity > kTopBlocks) {
+            const ScoreRoute route = score_route(n, capacity, fp16_pooled);
+            if (route == ScoreRoute::Scalar) {
+                if (n <= kMultiScoreMaxTokens) {
+                    const unsigned grid_x = static_cast<unsigned>(
+                        std::min((capacity + kScoreBlocks - 1) / kScoreBlocks, kMaxScoreCtas));
+                    if (fp16_pooled) {
+                        auto* const score_kernel = rope.scaled
+                                                       ? qsa_score_multi_kernel<true, __half>
+                                                       : qsa_score_multi_kernel<false, __half>;
+                        score_kernel<<<grid_x, kThreads, 0, stream>>>(
+                            proj_slice, first, offset, n, direct_weight(*weights.query_norm), eps,
+                            weights.unit_offset, static_cast<const __half*>(pooled.data),
+                            static_cast<unsigned*>(keys.data), capacity, rope, done_p);
+                    } else {
+                        auto* const score_kernel = rope.scaled
+                                                       ? qsa_score_multi_kernel<true, float>
+                                                       : qsa_score_multi_kernel<false, float>;
+                        score_kernel<<<grid_x, kThreads, 0, stream>>>(
+                            proj_slice, first, offset, n, direct_weight(*weights.query_norm), eps,
+                            weights.unit_offset, static_cast<const float*>(pooled.data),
+                            static_cast<unsigned*>(keys.data), capacity, rope, done_p);
+                    }
+                } else {
+                    const dim3 grid(
+                        static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
+                        static_cast<unsigned>(n));
+                    if (fp16_pooled) {
+                        auto* const score_kernel = rope.scaled ? qsa_score_kernel<true, __half>
+                                                               : qsa_score_kernel<false, __half>;
+                        score_kernel<<<grid, kThreads, 0, stream>>>(
+                            proj_slice, first, offset, direct_weight(*weights.query_norm), eps,
+                            weights.unit_offset, static_cast<const __half*>(pooled.data),
+                            static_cast<unsigned*>(keys.data), capacity, rope, done_p);
+                    } else {
+                        auto* const score_kernel = rope.scaled ? qsa_score_kernel<true, float>
+                                                               : qsa_score_kernel<false, float>;
+                        score_kernel<<<grid, kThreads, 0, stream>>>(
+                            proj_slice, first, offset, direct_weight(*weights.query_norm), eps,
+                            weights.unit_offset, static_cast<const float*>(pooled.data),
+                            static_cast<unsigned*>(keys.data), capacity, rope, done_p);
+                    }
+                }
+            } else if (route == ScoreRoute::VoltaWmma) {
+                Tensor queries = workspace.alloc(DType::FP16, {kHeads * kHeadDim, n});
+                auto* const query_kernel =
+                    rope.scaled ? qsa_query_kernel<true, __half> : qsa_query_kernel<false, __half>;
+                query_kernel<<<n, kThreads, 0, stream>>>(
+                    proj_slice, first, offset, direct_weight(*weights.query_norm), eps,
+                    weights.unit_offset, static_cast<__half*>(queries.data), rope, done_p);
+                CUDA_CHECK(cudaGetLastError());
+                const dim3 grid(static_cast<unsigned>((n + kVoltaTokens - 1) / kVoltaTokens),
+                                static_cast<unsigned>((capacity + kVoltaBlocks - 1) / kVoltaBlocks));
+                qsa_volta_wmma_score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                    static_cast<const __half*>(queries.data), first, offset,
+                    static_cast<const __half*>(pooled.data), static_cast<unsigned*>(keys.data), n,
+                    capacity);
+            } else {
+                Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, n});
+                auto* const query_kernel =
+                    rope.scaled ? qsa_query_kernel<true, float> : qsa_query_kernel<false, float>;
+                query_kernel<<<n, kThreads, 0, stream>>>(
+                    proj_slice, first, offset, direct_weight(*weights.query_norm), eps,
+                    weights.unit_offset, static_cast<float*>(queries.data), rope, done_p);
+                CUDA_CHECK(cudaGetLastError());
+                const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
+                const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
+                const dim3 grid(static_cast<unsigned>((n + tile_tokens - 1) / tile_tokens),
+                                static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
+                if (fp16_pooled) {
+                    auto* const score_kernel = route == ScoreRoute::Wide
+                                                   ? qsa_tile_score_kernel<kWideTokens, __half>
+                                                   : qsa_tile_score_kernel<kNarrowTokens, __half>;
+                    score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                        static_cast<const float*>(queries.data), first, offset,
+                        static_cast<const __half*>(pooled.data), static_cast<unsigned*>(keys.data),
+                        n, capacity);
+                } else {
+                    auto* const score_kernel =
+                        route == ScoreRoute::Tensor
+                            ? qsa_tensor_score_kernel
+                            : (route == ScoreRoute::Wide
+                                   ? qsa_tile_score_kernel<kWideTokens, float>
+                                   : qsa_tile_score_kernel<kNarrowTokens, float>);
+                    score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                        static_cast<const float*>(queries.data), first, offset,
+                        static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data),
+                        n, capacity);
+                }
+            }
             CUDA_CHECK(cudaGetLastError());
-            const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
-            const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
-            const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
-                            static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
-            auto* const score_kernel = route == ScoreRoute::Tensor ? qsa_tensor_score_kernel
-                                       : route == ScoreRoute::Wide
-                                           ? qsa_tile_score_kernel<kWideTokens>
-                                           : qsa_tile_score_kernel<kNarrowTokens>;
-            score_kernel<<<grid, kTileThreads, 0, stream>>>(
-                static_cast<const float*>(queries.data), first,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), tokens,
-                capacity);
+        }
+        if (split) {
+            const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
+                            static_cast<unsigned>(n));
+            qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
+                first, offset, static_cast<const unsigned*>(keys.data), capacity,
+                static_cast<int*>(candidates.data), done_p, sel_slice, cnt_slice);
+        } else {
+            qsa_select_kernel<<<n, kThreads, 0, stream>>>(
+                first, offset, static_cast<const unsigned*>(keys.data), capacity, sel_slice,
+                cnt_slice);
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    if (split) {
-        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
-                        static_cast<unsigned>(tokens));
-        qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
-            static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
-    } else {
-        qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
-    }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops

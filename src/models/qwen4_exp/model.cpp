@@ -193,6 +193,18 @@ GdnWeights bind_gdn_share(Bindings& b, const TextConfig& c, const std::string& p
     return out;
 }
 
+// Whether two parameters are stored in one object.
+bool one_object(const artifact::Reader& reader, const std::string& a, const std::string& b) {
+    const auto& bindings = reader.directory().bindings;
+    const auto first = bindings.find(a), second = bindings.find(b);
+    if (first == bindings.end() || second == bindings.end()) {
+        throw artifact::ArtifactError("missing logical parameter " +
+                                      (first == bindings.end() ? a : b));
+    }
+    return !first->second.parts.empty() && !second->second.parts.empty() &&
+           first->second.parts.front().object.index == second->second.parts.front().object.index;
+}
+
 // A rank's share of a sparse-attention mixer: the query and gate rows of the query heads that read
 // its KV heads, the key and value rows of those heads and the matching input columns of the output
 // projection. The norms and the indexer, which every rank holding heads runs whole: replicas.
@@ -226,8 +238,21 @@ SparseAttentionWeights bind_attention_share(Bindings& b, const TextConfig& c, co
                              column_piece({query}));
     out.query_norm       = whole(a + "query_norm", {c.head_dim}, {}, scalar_format(c));
     out.key_norm         = whole(a + "key_norm", {c.head_dim}, {}, scalar_format(c));
-    out.index_query      = whole(i + "query", {iq, h}, input, {});
-    out.index_key        = whole(i + "key", {c.indexer_head_dim, h}, input, {});
+    // Keep index_query and index_key joined in one contiguous replica on peer ranks just as rank 0
+    // sees them, so ops::joins fuses them into a single linear_together launch instead of two
+    // separate GEMVs plus two cudaMemcpy2DAsync copies per QSA layer.
+    if (rank != 0 && one_object(b.binder.reader(), i + "query", i + "key")) {
+        const std::array<Bindings::JointPart, 2> idx_parts{{
+            {i + "query", {iq, h}, input},
+            {i + "key", {c.indexer_head_dim, h}, input},
+        }};
+        const auto ids  = b.joint_piece(idx_parts, rank);
+        out.index_query = ids[0];
+        out.index_key   = ids[1];
+    } else {
+        out.index_query = whole(i + "query", {iq, h}, input, {});
+        out.index_key   = whole(i + "key", {c.indexer_head_dim, h}, input, {});
+    }
     out.index_query_norm = whole(i + "query_norm", {c.indexer_head_dim}, {}, scalar_format(c));
     out.index_key_norm   = whole(i + "key_norm", {c.indexer_head_dim}, {}, scalar_format(c));
     return out;
@@ -462,18 +487,6 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
 // Zero bytes after each down bank, and after each latent gate and up bank; see bind_moe. A
 // 512-value NVFP4 activation step reads at most 448 values (252 bytes) past a row.
 constexpr std::uint64_t kExpertTail = 256;
-
-// Whether two parameters are stored in one object.
-bool one_object(const artifact::Reader& reader, const std::string& a, const std::string& b) {
-    const auto& bindings = reader.directory().bindings;
-    const auto first = bindings.find(a), second = bindings.find(b);
-    if (first == bindings.end() || second == bindings.end()) {
-        throw artifact::ArtifactError("missing logical parameter " +
-                                      (first == bindings.end() ? a : b));
-    }
-    return !first->second.parts.empty() && !second->second.parts.empty() &&
-           first->second.parts.front().object.index == second->second.parts.front().object.index;
-}
 
 // Expert parallelism: rank r's experts [ends[r], ends[r + 1]) of one MoE layer as one device
 // selection per stored bank (a [gate; up] bank, or a gate and an up bank, and a down bank), each
@@ -1025,7 +1038,8 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
 }
 
 // The artifact's indexed proposal head over the public tokens, for the MTP block's drafts.
-ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens) {
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
+                              std::span<const double> tensor_split) {
     const auto& proposal = b.binder.reader().directory().component("text").proposal;
     if (!proposal) {
         throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
@@ -1036,9 +1050,24 @@ ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t pu
             " public tokens");
     }
     ProposalWeights out;
-    out.rows      = static_cast<std::uint32_t>(proposal->rows);
-    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size},
-                                {"mtp/final_hidden"});
+    out.rows = static_cast<std::uint32_t>(proposal->rows);
+    if (!tensor_split.empty()) {
+        const Shape shape{proposal->rows, c.hidden_size};
+        const std::vector<bool> allowed = b.row_ends("proposal/head", shape);
+        std::vector<std::uint64_t> ends;
+        for (std::uint64_t row = 128; row < proposal->rows; row += 128) {
+            if (allowed[row]) { ends.push_back(row); }
+        }
+        out.head_rows = split_shares(proposal->rows, ends, tensor_split);
+        for (std::size_t rank = 0; rank < tensor_split.size(); ++rank) {
+            out.head_shares.push_back(
+                b.piece("proposal/head", shape, {"mtp/final_hidden"}, {}, rank,
+                        row_piece({out.head_rows[rank], out.head_rows[rank + 1]})));
+        }
+    } else {
+        out.head = b.parameter("proposal/head", {proposal->rows, c.hidden_size},
+                               {"mtp/final_hidden"});
+    }
     out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
     std::set<std::int32_t> unique;
     for (const auto id :
@@ -1289,31 +1318,80 @@ std::vector<std::uint64_t> expert_ends(std::uint32_t experts, std::span<const do
 std::vector<double> default_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed) {
-    // A DSpine drafter and its head-write table also sit on rank 0.
-    std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
-    if (!options.dspine.empty() && !rank_free.empty()) {
-        const std::uint64_t drafter =
-            dspine::weight_bytes(options.dspine) +
-            dspine::head_write_bytes(dspine::read_config(options.dspine));
-        rank_free.front() -= std::min(rank_free.front(), drafter);
+    if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
+        throw std::invalid_argument("an expert split needs the free bytes and speed of each rank");
     }
-    // The MTP block's experts stay whole on rank 0 with the rest of the block.
-    return models::default_expert_split(
-        reader,
-        [&](std::string_view name) {
-            return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
-                   (options.proposal && name.starts_with("proposal/")) ||
-                   (options.dflash2 && name.starts_with("dflash2/")) ||
-                   (options.vision && name.starts_with("vision/"));
-        },
-        [](std::string_view name) {
-            // What the split divides: the routed experts, or dense Qwen4's MLP rows (the mixers'
-            // heads divide with them; the MLP is the bulk of a dense layer).
-            return name.starts_with("text/") &&
-                   (name.find("/moe/experts/") != std::string_view::npos ||
-                    name.find("/mlp/") != std::string_view::npos);
-        },
-        rank_free, speed);
+    const auto is_loaded = [&](std::string_view name) {
+        return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+               (options.proposal && name.starts_with("proposal/")) ||
+               (options.dflash2 && name.starts_with("dflash2/")) ||
+               (options.vision && name.starts_with("vision/"));
+    };
+    const auto is_divided = [](std::string_view name) {
+        return (name.starts_with("text/") &&
+                (name.find("/moe/experts/") != std::string_view::npos ||
+                 name.find("/mlp/") != std::string_view::npos ||
+                 name.find("/moe/shared/") != std::string_view::npos ||
+                 name.find("/gdn/") != std::string_view::npos ||
+                 name.find("/attention/") != std::string_view::npos ||
+                 name == "text/output_head")) ||
+               name == "proposal/head";
+    };
+    const auto is_rank0_only = [](std::string_view name) {
+        return name.starts_with("mtp/") ||
+               (name.starts_with("proposal/") && name != "proposal/head") ||
+               name.starts_with("dflash2/") || name.starts_with("vision/");
+    };
+    std::set<std::size_t> divided_objects, replicated_objects, rank0_objects;
+    std::uint64_t output_head_bytes = 0;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (!is_loaded(name)) { continue; }
+        auto& bucket = is_divided(name)     ? divided_objects
+                       : is_rank0_only(name) ? rank0_objects
+                                             : replicated_objects;
+        for (const auto& part : binding.parts) {
+            bucket.insert(part.object.index);
+            if (name == "text/output_head") {
+                output_head_bytes += artifact::object_bytes(
+                    reader.directory().object(artifact::ObjectHandle{part.object.index}));
+            }
+        }
+    }
+    const auto sum_bytes = [&](const std::set<std::size_t>& objects) {
+        std::uint64_t total = 0;
+        for (const std::size_t index : objects) {
+            total +=
+                artifact::object_bytes(reader.directory().object(artifact::ObjectHandle{index}));
+        }
+        return total;
+    };
+    const std::uint64_t divided    = sum_bytes(divided_objects);
+    const std::uint64_t replicated = sum_bytes(replicated_objects);
+    // Rank 0 only duplicates the whole output_head when DSpine requires it; DFlash2 uses
+    // head_shares across ranks.
+    const bool keep_whole_head = !options.dspine.empty();
+    std::uint64_t rank0_extra =
+        sum_bytes(rank0_objects) +
+        (keep_whole_head ? output_head_bytes * (free_bytes.size() - 1) / free_bytes.size() : 0ULL);
+    if (!options.dspine.empty()) {
+        rank0_extra += dspine::weight_bytes(options.dspine) +
+                       dspine::head_write_bytes(dspine::read_config(options.dspine));
+    }
+    if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
+    // Reserve state, workspace and CUDA context headroom on every rank; rank 0 keeps extra room
+    // for MTP/drafter state, logits and staging. When total headroom is tight (room < 1.0), shrink
+    // shares proportionally to remaining capacity rather than ignoring capacity and overloading
+    // either rank.
+    const std::uint64_t kFirstMargin    = options.mtp ? (1728ULL << 20) : (1600ULL << 20);
+    constexpr std::uint64_t kPeerMargin = 1600ULL << 20;
+    std::vector<double> capacity(free_bytes.size());
+    for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
+        const std::uint64_t fixed =
+            replicated + (rank == 0 ? kFirstMargin + rank0_extra : kPeerMargin);
+        capacity[rank] =
+            free_bytes[rank] > fixed ? double(free_bytes[rank] - fixed) / double(divided) : 0.0;
+    }
+    return fill_shares(speed, capacity, /*shrinks=*/true);
 }
 
 ops::WeightInput Model::input(WeightId id) const {
@@ -1498,12 +1576,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
     if (tensor_parallel) {
-        // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
-        // in proportion to the split and ending on the head's stored row bounds and on whole
-        // 128-row tiles of a GGUF head's matrix product. A prompt pass with logits of hundreds of
-        // positions projects them with the whole head on rank 0 instead (below): gathering the
-        // other ranks' rows of them through host memory costs more than their share saves.
+        // Every rank projects its rows of the head, for the text, for the MTP block's drafts, and
+        // for DFlash2 proposals, in proportion to the split and ending on the head's stored row
+        // bounds and on whole 128-row tiles of a GGUF head's matrix product. A prompt pass with
+        // logits of hundreds of positions projects them with the whole head on rank 0 instead
+        // (below): gathering the other ranks' rows of them through host memory costs more than
+        // their share saves.
         const Shape shape{config.vocab_size, config.hidden_size};
         const std::vector<bool> allowed = b.row_ends("text/output_head", shape);
         std::vector<std::uint64_t> ends;
@@ -1518,10 +1598,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         head_uses = {"text/final_hidden"};
     }
-    // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
-    weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
-                                      std::move(head_uses));
+    // DSpine drafts project through the whole head on rank 0; ordinary tensor-parallel and DFlash2
+    // runs use `head_shares` alone, saving the duplicate head copy on rank 0.
+    if (!tensor_parallel || !options.dspine.empty()) {
+        weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
+                                          std::move(head_uses));
+        weights.has_whole_head = true;
+    } else {
+        weights.has_whole_head = false;
+    }
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);
     std::vector<TensorShare> shares;
     if (tensor_parallel) { shares = plan_tensor_shares(b, config, options.tensor_split); }
@@ -1603,7 +1688,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (mtp_config) {
         mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
         if (options.proposal) {
-            mtp_weights->proposal = bind_proposal(b, config, resources.public_token_count);
+            mtp_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, options.tensor_split);
         }
     }
     std::optional<DFlash2Weights> dflash2_weights;

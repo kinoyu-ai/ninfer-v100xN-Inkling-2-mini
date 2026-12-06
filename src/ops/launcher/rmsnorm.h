@@ -17,7 +17,7 @@ namespace ninfer::ops::detail {
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                     const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream,
                     void* vector_input = nullptr, std::int32_t vector_k = 0,
-                    bool transposed = false);
+                    bool transposed = false, const std::int32_t* input_columns = nullptr);
 
 // Whether aligned BF16 rows of D values (with that epilogue) take a route that writes the q8 form.
 [[nodiscard]] bool rmsnorm_q8_route(std::int32_t d, bool unit_offset, bool gated);
